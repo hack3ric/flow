@@ -135,11 +135,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
       OpenSent { stream } => Ok(SessionEvent::Message(self.reader.read_frame(stream).await?)),
       OpenConfirm { stream, timers, .. } => select! {
         frame = self.reader.read_frame(stream) => Ok(SessionEvent::Message(frame?)),
-        inst = timers.as_mut().unwrap().tick(), if timers.is_some() => Ok(SessionEvent::Tick(inst)),
+        inst = Timers::next_tick(timers) => Ok(SessionEvent::Tick(inst)),
       },
       Established { stream, timers, .. } => select! {
         frame = self.reader.read_frame(stream) => Ok(SessionEvent::Message(frame?)),
-        inst = timers.as_mut().unwrap().tick(), if timers.is_some() => Ok(SessionEvent::Tick(inst)),
+        inst = Timers::next_tick(timers) => Ok(SessionEvent::Tick(inst)),
         result = self.routes.process() => Ok(SessionEvent::Kernel(result)),
       },
     }
@@ -242,7 +242,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
       },
       SessionEvent::Tick(inst) => match &mut self.state {
         OpenConfirm { stream, timers, .. } | Established { stream, timers, .. } => {
-          timers.as_mut().unwrap().process_tick(inst, stream).await?;
+          if let Some(timers) = timers {
+            timers.process_tick(inst, stream).await?;
+          }
         }
         Idle | Connect | Active | OpenSent { .. } => unreachable!("timer event in state without timers"),
       },
@@ -324,8 +326,9 @@ impl Timers {
       let keepalive_time = hold_time / 3;
       let hold = Duration::from_secs(hold_time.into());
       let keepalive = Duration::from_secs(keepalive_time.into());
+      let tick_secs = (gcd(hold_time, keepalive_time) / 2).max(1);
       Self {
-        clock: interval(Duration::from_secs(u64::from(gcd(hold_time, keepalive_time) / 2))),
+        clock: interval(Duration::from_secs(tick_secs.into())),
         hold_timer: (hold, now + hold),
         keepalive_timer: (keepalive, now + keepalive),
       }
@@ -337,8 +340,11 @@ impl Timers {
     *next = Instant::now() + *dur;
   }
 
-  pub async fn tick(&mut self) -> Instant {
-    self.clock.tick().await
+  async fn next_tick(timers: &mut Option<Self>) -> Instant {
+    match timers {
+      Some(timers) => timers.clock.tick().await,
+      None => pending().await,
+    }
   }
 
   pub async fn process_tick(&mut self, inst: Instant, stream: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
@@ -445,3 +451,44 @@ fn print_withdraw<'a>(nlris: impl Iterator<Item = &'a Nlri> + 'a) -> impl Displa
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use clap::Parser;
+  use test_case::test_case;
+  use tokio::io::duplex;
+
+  #[test_case(0, 240; "disabled locally")]
+  #[test_case(240, 0; "disabled by peer")]
+  #[tokio::test]
+  async fn zero_hold_time(local: u16, remote: u16) -> anyhow::Result<()> {
+    let mut config = RunArgs::try_parse_from(["run", "--dry-run"])?;
+    config.hold_time = local;
+    let (tx, _rx) = mpsc::channel(1);
+    let mut session = Session::new(config, tx).await?;
+    let (stream, mut peer) = duplex(1024);
+    session.accept(stream, "[::1]:179".parse()?).await?;
+
+    OpenMessage::with_caps(65000, remote, 1).send(&mut peer).await?;
+    let event = session.next_event().await;
+    session.handle_event(event).await?;
+    assert!(matches!(session.state(), OpenConfirm { timers: None, .. }));
+
+    // Read a KEEPALIVE in both OpenConfirm and Established without a timer.
+    for _ in 0..2 {
+      Message::Keepalive.send(&mut peer).await?;
+      let event = session.next_event().await;
+      session.handle_event(event).await?;
+      assert!(matches!(session.state(), Established { timers: None, .. }));
+    }
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn valid_nonzero_hold_times_enable_timers() {
+    for hold_time in 3..=u16::MAX {
+      assert!(Timers::new(hold_time).is_some());
+    }
+  }
+}
