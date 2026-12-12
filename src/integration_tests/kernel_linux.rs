@@ -3,8 +3,9 @@ use super::helpers::cli::{CliGuard, close_cli, run_cli_with_bird, run_cli_with_e
 use super::helpers::kernel::rtnl::{create_dummy_link, get_ip_route, get_ip_rule, remove_link, route_msg_normalize};
 use super::helpers::kernel::{ensure_loopback_up, ensure_root, pick_port};
 use super::{BIRD_CONFIG_1, EXABGP_CONFIG_1, TestEvent};
-use crate::args::Cli;
-use crate::bgp::flow::Op;
+use crate::args::{Cli, Command};
+use crate::bgp::flow::{Component, Flowspec, Op};
+use crate::bgp::route::{Ipv6ExtCommunity, RouteInfo};
 use crate::integration_tests::helpers::kernel::linux::{get_nft_stmts, print_ip_route, print_ip_rule, print_nft_chain};
 use crate::integration_tests::helpers::kernel::rtnl::make_ip_rule_mark;
 use crate::ipc::{get_sock_path, get_states};
@@ -12,6 +13,7 @@ use crate::kernel::nft::{
   ACCEPT, DROP, make_limit, make_match, make_meta, make_payload_field, make_payload_raw, mangle_stmt, prefix_stmt,
   range_stmt,
 };
+use crate::kernel::{Error as KernelError, Kernel, Linux};
 use crate::net::IpPrefix;
 use clap::Parser;
 use itertools::Itertools;
@@ -20,6 +22,7 @@ use nftables::expr::Expression::Number;
 use nftables::expr::{self, MetaKey};
 use rand::Rng;
 use rand::distr::Alphanumeric;
+use rtnetlink::Error::NetlinkError;
 use rtnetlink::packet_route::route::{RouteAttribute, RouteType};
 use rtnetlink::{IpVersion, RouteMessageBuilder};
 use std::cell::Cell;
@@ -387,6 +390,77 @@ async fn test_ipv6_offset_bird_2_16() -> anyhow::Result<()> {
   // nft may render the leading four bits as a masked byte.
   assert!(rules[0].ends_with(&[chunk(256, 32, 0x12345678), DROP]));
   assert!(rules[1].ends_with(&[chunk(72, 24, 0xabcdef), chunk(96, 24, 0x123456), DROP]));
+  Ok(())
+}
+
+async fn redirect_kernel(table_id: u32) -> anyhow::Result<(Linux, rtnetlink::Handle)> {
+  ensure_root();
+  ensure_loopback_up().await?;
+  let (conn, handle, _) = rtnetlink::new_connection()?;
+  tokio::spawn(conn);
+  let (_, _, cli) = prepare_kernel_test(table_id).await?;
+  let Command::Run(args) = cli.command else {
+    unreachable!()
+  };
+  Ok((Linux::new(args.kernel).await?, handle))
+}
+
+fn redirect_to(ip: Ipv6Addr) -> RouteInfo<'static> {
+  RouteInfo {
+    ipv6_ext_comm: [Ipv6ExtCommunity::new(true, 0x0c, ip, 0)].into(),
+    ..Default::default()
+  }
+}
+
+#[apply(test_local!)]
+async fn test_failed_route_preserves_table_reuse() -> anyhow::Result<()> {
+  let table_id = 0xffff0010;
+  let (mut kernel, handle) = redirect_kernel(table_id).await?;
+  let link = create_dummy_link(&handle, "fd10::1/64".parse()?).await?;
+  let first = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:1::/48".parse()?, 0))?;
+  let second = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:2::/48".parse()?, 0))?;
+  let valid = redirect_to("fd10::2".parse()?);
+  // The lookup succeeds, but Linux rejects a local IPv6 gateway on route
+  // insertion.
+  let invalid = redirect_to(Ipv6Addr::LOCALHOST);
+  let first_id = kernel.apply(&first, None, &valid).await?;
+  let failure = kernel.apply(&second, None, &invalid).await;
+  let after_failure = get_ip_route(&handle, IpVersion::V6, table_id).await?;
+  let second_id = kernel.apply(&second, None, &valid).await?;
+  let after_retry = get_ip_route(&handle, IpVersion::V6, table_id).await?;
+
+  kernel.remove(&first_id).await;
+  kernel.remove(&second_id).await;
+  kernel.terminate().await;
+  remove_link(&handle, link).await?;
+  assert!(matches!(failure, Err(KernelError::RtNetlink(NetlinkError(_)))));
+  assert_eq!(after_failure.len(), 1);
+  assert_eq!(after_retry.len(), 2);
+  for family in [IpVersion::V4, IpVersion::V6] {
+    let rule = make_ip_rule_mark(family.clone(), 100, table_id, table_id);
+    assert!(!get_ip_rule(&handle, family).await?.contains(&rule));
+  }
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_partial_policy_rule_failure() -> anyhow::Result<()> {
+  let table_id = 0xffff0020;
+  let (mut kernel, handle) = redirect_kernel(table_id).await?;
+  // Force the IPv6 rule addition to fail after IPv4 has succeeded.
+  let existing = make_ip_rule_mark(IpVersion::V6, 100, table_id, table_id);
+  let mut add = handle.rule().add().v6();
+  *add.message_mut() = existing.clone();
+  add.execute().await?;
+  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:3::/48".parse()?, 0))?;
+  let result = kernel.apply(&spec, None, &redirect_to(Ipv6Addr::LOCALHOST)).await;
+  let v4 = get_ip_rule(&handle, IpVersion::V4).await?;
+  kernel.terminate().await;
+  let v6 = get_ip_rule(&handle, IpVersion::V6).await?;
+  handle.rule().del(existing.clone()).execute().await?;
+  assert!(matches!(result, Err(KernelError::RtNetlink(NetlinkError(e))) if e.raw_code() == -libc::EEXIST));
+  assert!(!v4.contains(&make_ip_rule_mark(IpVersion::V4, 100, table_id, table_id)));
+  assert!(v6.contains(&existing));
   Ok(())
 }
 

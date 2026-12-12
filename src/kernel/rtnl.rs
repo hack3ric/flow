@@ -3,8 +3,8 @@ use crate::bgp::flow::Flowspec;
 use crate::net::{Afi, IpPrefix};
 use crate::util::grace;
 use clap::Args;
+use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
-use futures::{StreamExt, try_join};
 use libc::{EHOSTUNREACH, ENETUNREACH};
 use log::{debug, trace};
 use rtnetlink::Error::NetlinkError;
@@ -57,30 +57,23 @@ impl<K: Kernel> RtNetlink<K> {
     let prefix = spec.dst_prefix();
     let attrs = self.get_route(prefix.afi(), next_hop).await?;
 
-    // Create table first...
-    let (table_id, table_created) = if let Some((table_id, prefixes)) =
-      (self.rules).iter_mut().find(|(_, v)| v.iter().all(|p| !p.overlaps(prefix)))
-    {
-      // there's a table whose content doesn't overlap with our prefix, we reuse
-      // it
-      prefixes.insert(prefix);
-      (*table_id, false)
-    } else {
-      let table_id = self.next_table();
-      self.rules.insert(table_id, Some(prefix).into_iter().collect());
-
+    let table_id = self.next_table_for(prefix);
+    let new_table = !self.rules.contains_key(&table_id);
+    if new_table {
       let rule_add = (self.handle.rule().add())
         .fw_mark(table_id)
         .action(RuleAction::ToTable)
         .table_id(table_id)
         .priority(self.args.rt_rule_priority);
 
-      // TODO: separate v4 and v6 tables
-      try_join!(rule_add.clone().v4().execute(), rule_add.v6().execute())?;
-      (table_id, true)
-    };
+      // Install in order so a partial failure only rolls back our own rule.
+      rule_add.clone().v4().execute().await?;
+      if let Err(error) = rule_add.v6().execute().await {
+        self.del_rule_for(table_id, AddressFamily::Inet).await;
+        return Err(error.into());
+      }
+    }
 
-    // ...and then add route to the table...
     let mut msg = RouteMessageBuilder::<IpAddr>::new()
       .destination_prefix(prefix.prefix(), prefix.len())
       .expect("destination prefix should be valid")
@@ -92,14 +85,14 @@ impl<K: Kernel> RtNetlink<K> {
       msg.header.kind = RouteType::Throw;
     };
     if let Err(error) = self.handle.route().add(msg).replace().execute().await {
-      if table_created {
-        self.rules.remove(&table_id);
+      if new_table {
         self.del_rule(table_id).await;
       }
       return Err(error.into());
     }
 
-    // ...and finally insert to our own database
+    // Only installed routes may reserve prefixes in a shared table.
+    self.rules.entry(table_id).or_default().insert(prefix);
     self.routes.insert(id, RouteEntry { prefix, next_hop, table_id, attrs });
 
     Ok(table_id)
@@ -148,10 +141,16 @@ impl<K: Kernel> RtNetlink<K> {
 
   /// Deletes kernel `ip rule`. `self.rules` remains unchanged.
   async fn del_rule(&self, table_id: u32) {
+    self.del_rule_for(table_id, AddressFamily::Inet).await;
+    self.del_rule_for(table_id, AddressFamily::Inet6).await;
+  }
+
+  async fn del_rule_for(&self, table_id: u32, family: AddressFamily) {
     // TODO: add RuleMessageBuilder to rtnetlink crate
     let mut msg = RuleMessage::default();
-    msg.header.family = AddressFamily::Inet;
+    msg.header.family = family;
     msg.attributes.push(RuleAttribute::FwMark(table_id));
+    msg.attributes.push(RuleAttribute::Priority(self.args.rt_rule_priority));
     msg.header.action = RuleAction::ToTable;
     if table_id > 255 {
       msg.attributes.push(RuleAttribute::Table(table_id));
@@ -159,13 +158,8 @@ impl<K: Kernel> RtNetlink<K> {
       msg.header.table = table_id as u8;
     }
     grace(
-      self.handle.rule().del(msg.clone()).execute().await,
-      "failed to delete IPv4 rule",
-    );
-    msg.header.family = AddressFamily::Inet6;
-    grace(
       self.handle.rule().del(msg).execute().await,
-      "failed to delete IPv6 rule",
+      &format!("failed to delete {family:?} rule for table {table_id}"),
     );
   }
 
