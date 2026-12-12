@@ -508,7 +508,8 @@ impl UpdateMessage<'static> {
                 withdraw.get_or_insert(MalformedAsPath);
                 break;
               };
-              // The segment length counts four-octet ASNs within this attribute.
+              // The segment length counts four-octet ASNs within this
+              // attribute.
               let count = path.read_u8().await?;
               if count == 0 || u64::from(count) * 4 > path.limit() {
                 discard(path).await?;
@@ -1107,13 +1108,10 @@ mod tests {
       2, 2, 0, 0, 0xfd, 0xe9, 0, 1, 0, 0, // AS_SEQUENCE
     ])
     .await?;
-    assert_eq!(
-      msg.route_info.as_path.as_slice(),
-      [
-        AsSegment::ConfedSequence(smallvec![65000]),
-        AsSegment::Sequence(smallvec![65001, 65536])
-      ]
-    );
+    assert_eq!(msg.route_info.as_path.as_slice(), [
+      AsSegment::ConfedSequence(smallvec![65000]),
+      AsSegment::Sequence(smallvec![65001, 65536])
+    ]);
     assert!(msg.old_nlri.is_some());
     Ok(())
   }

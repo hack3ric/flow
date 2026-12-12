@@ -607,18 +607,15 @@ mod tests {
 
     let ip = Ipv4Addr::new(192, 0, 2, 1);
     for (action, bytes) in [
-      (
-        RedirectToIp { ip: ip.into(), copy: false },
-        [0x01, 0x0c, 192, 0, 2, 1, 0, 0],
-      ),
-      (
-        RedirectToIp { ip: ip.into(), copy: true },
-        [0x01, 0x0c, 192, 0, 2, 1, 0, 1],
-      ),
-      (
-        RtRedirect { rt: GlobalAdmin::Ipv4(ip), value: 1234 },
-        [0x81, 0x08, 192, 0, 2, 1, 4, 210],
-      ),
+      (RedirectToIp { ip: ip.into(), copy: false }, [
+        0x01, 0x0c, 192, 0, 2, 1, 0, 0,
+      ]),
+      (RedirectToIp { ip: ip.into(), copy: true }, [
+        0x01, 0x0c, 192, 0, 2, 1, 0, 1,
+      ]),
+      (RtRedirect { rt: GlobalAdmin::Ipv4(ip), value: 1234 }, [
+        0x81, 0x08, 192, 0, 2, 1, 4, 210,
+      ]),
     ] {
       let comm = action.into_ext_comm().left().unwrap();
       assert_eq!(comm.0, bytes);
