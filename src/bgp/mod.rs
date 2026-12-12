@@ -15,7 +15,6 @@ use msg::HeaderError::*;
 use msg::OpenError::*;
 use msg::{Message, MessageReader, MessageSend, Notification, OpenMessage, SendAndReturn, UpdateError};
 use nlri::{Nlri, NlriContent, NlriError, NlriKind};
-use num_integer::gcd;
 use replace_with::replace_with_or_abort;
 use route::Routes;
 use serde::{Deserialize, Serialize};
@@ -31,7 +30,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpStream;
 use tokio::select;
-use tokio::time::{Duration, Instant, Interval, interval};
+use tokio::time::{Duration, Instant, sleep_until};
 
 #[cfg(test)]
 use {crate::integration_tests::TestEvent, tokio::sync::mpsc};
@@ -205,6 +204,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         },
         Established { stream, timers, .. } => match Message::parse(&frame, stream).await {
           Ok(Message::Update(msg)) => {
+            if let Some(timers) = timers {
+              timers.update_hold();
+            }
             if let Some((afi, safi)) = msg.is_end_of_rib() {
               debug!("received End-of-RIB of ({afi}, {safi:?})");
               #[cfg(test)]
@@ -313,45 +315,46 @@ impl State<BufReader<TcpStream>> {
 
 #[derive(Debug)]
 pub struct Timers {
-  clock: Interval,
-  hold_timer: (Duration, Instant),
-  keepalive_timer: (Duration, Instant),
+  hold_time: Duration,
+  hold_deadline: Instant,
+  keepalive_interval: Duration,
+  keepalive_deadline: Instant,
 }
 
 impl Timers {
   pub fn new(hold_time: u16) -> Option<Self> {
     (hold_time != 0).then(|| {
       let now = Instant::now();
-      let keepalive_time = hold_time / 3;
-      let hold = Duration::from_secs(hold_time.into());
-      let keepalive = Duration::from_secs(keepalive_time.into());
-      let tick_secs = (gcd(hold_time, keepalive_time) / 2).max(1);
+      let keepalive_interval = Duration::from_secs((hold_time / 3).max(1).into());
+      let hold_time = Duration::from_secs(hold_time.into());
       Self {
-        clock: interval(Duration::from_secs(tick_secs.into())),
-        hold_timer: (hold, now + hold),
-        keepalive_timer: (keepalive, now + keepalive),
+        hold_time,
+        hold_deadline: now + hold_time,
+        keepalive_interval,
+        keepalive_deadline: now + keepalive_interval,
       }
     })
   }
 
   pub fn update_hold(&mut self) {
-    let (dur, next) = &mut self.hold_timer;
-    *next = Instant::now() + *dur;
+    self.hold_deadline = Instant::now() + self.hold_time;
   }
 
-  async fn next_tick(timers: &mut Option<Self>) -> Instant {
-    match timers {
-      Some(timers) => timers.clock.tick().await,
-      None => pending().await,
-    }
+  async fn next_tick(timers: &Option<Self>) -> Instant {
+    let Some(timers) = timers else {
+      return pending().await;
+    };
+    sleep_until(min(timers.hold_deadline, timers.keepalive_deadline)).await;
+    Instant::now()
   }
 
   pub async fn process_tick(&mut self, inst: Instant, stream: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
-    if self.hold_timer.1 <= inst {
+    if self.hold_deadline <= inst {
       Notification::HoldTimerExpired.send_and_return(stream).await?;
     }
-    if self.keepalive_timer.1 <= inst {
+    if self.keepalive_deadline <= inst {
       Message::Keepalive.send(stream).await?;
+      self.keepalive_deadline = Instant::now() + self.keepalive_interval;
     }
     Ok(())
   }
@@ -456,7 +459,74 @@ mod tests {
   use super::*;
   use clap::Parser;
   use test_case::test_case;
-  use tokio::io::duplex;
+  use tokio::io::{AsyncWriteExt, duplex};
+  use tokio::time::advance;
+
+  #[test_case(&[]; "end of rib")]
+  #[test_case(&[24, 192, 0, 2]; "prefix withdrawal")]
+  #[tokio::test(start_paused = true)]
+  async fn update_restarts_hold_timer(withdrawn: &[u8]) -> anyhow::Result<()> {
+    let config = RunArgs::try_parse_from(["run", "--dry-run"])?;
+    let (tx, _rx) = mpsc::channel(1);
+    let mut session = Session::new(config, tx).await?;
+    let (stream, mut peer) = duplex(1024);
+    session.state = Established {
+      stream,
+      remote_open: OpenMessage::with_caps(65000, 12, 1),
+      timers: Timers::new(12),
+    };
+
+    // An UPDATE with no path attributes or announced prefixes.
+    let mut frame = vec![0xff; 16];
+    frame.extend([0, 23 + withdrawn.len() as u8, msg::MessageKind::Update as u8]);
+    extend_with_u16_len(&mut frame, |buf| buf.extend_from_slice(withdrawn));
+    frame.extend([0, 0]);
+
+    advance(Duration::from_secs(3)).await;
+    peer.write_all(&frame).await?;
+    let event = session.next_event().await;
+    session.handle_event(event).await?;
+
+    // At the original deadline (t=12), the UPDATE still keeps the session
+    // alive.
+    advance(Duration::from_secs(9)).await;
+    let event = session.next_event().await;
+    session.handle_event(event).await?;
+    assert!(matches!(session.state(), Established { .. }));
+    assert!(matches!(Message::read_raw(&mut peer).await?, Message::Keepalive));
+
+    // The refreshed hold deadline (t=15) comes before the next keepalive
+    // (t=16).
+    let event = session.next_event().await;
+    let result = session.handle_event(event).await;
+    assert!(matches!(
+      result,
+      Err(Error::Notification(Notification::HoldTimerExpired))
+    ));
+    assert!(matches!(session.state(), Active));
+    Ok(())
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn keepalive_restarts_after_send() -> anyhow::Result<()> {
+    let mut timers = Timers::new(12).unwrap();
+    let mut sent = Vec::new();
+    let mut keepalive = Vec::new();
+    Message::Keepalive.write_msg(&mut keepalive);
+
+    // The first send runs one second late. The next one is due at t=9.
+    advance(Duration::from_secs(5)).await;
+    timers.process_tick(Instant::now(), &mut sent).await?;
+    assert_eq!(sent, keepalive);
+    sent.clear();
+    advance(Duration::from_secs(3)).await;
+    timers.process_tick(Instant::now(), &mut sent).await?;
+    assert!(sent.is_empty());
+    advance(Duration::from_secs(1)).await;
+    timers.process_tick(Instant::now(), &mut sent).await?;
+    assert_eq!(sent, keepalive);
+    Ok(())
+  }
 
   #[test_case(0, 240; "disabled locally")]
   #[test_case(240, 0; "disabled by peer")]

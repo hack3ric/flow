@@ -57,7 +57,6 @@ itertools = "0.14.0"
 libc = "0.2.161"
 log = "0.4.21"
 nix = { version = "0.30.0", features = ["user"] }
-num-integer = "0.1.46"
 postcard = { version = "1.0.10", default-features = false, features = [
   "use-std",
 ] }
@@ -98,7 +97,7 @@ netlink-packet-core = "0.8.1"
 nix = { version = "0.30.0", features = ["net"] }
 rand = "0.9.0"
 test-case = "3.3.1"
-tokio = { version = "1.38.0", features = ["time"] }
+tokio = { version = "1.38.0", features = ["time", "test-util"] }
 version-compare = "0.2.0"
 
 [profile.release]

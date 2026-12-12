@@ -60,7 +60,7 @@ pub struct RunArgs {
   )]
   pub allowed_ips: Vec<IpPrefix>,
 
-  /// Time in seconds before shutdown since the last received keepalive.
+  /// Seconds to wait for a KEEPALIVE or UPDATE before closing the session.
   ///
   /// Keepalive time is set to 1/3 of hold time. Set 0 to disable keepalive
   /// mechanism. Hold time of 1 or 2 are invalid and will be rejected.
