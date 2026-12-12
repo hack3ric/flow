@@ -61,7 +61,8 @@ impl<K: Kernel> RtNetlink<K> {
     let (table_id, table_created) = if let Some((table_id, prefixes)) =
       (self.rules).iter_mut().find(|(_, v)| v.iter().all(|p| !p.overlaps(prefix)))
     {
-      // there's a table whose content doesn't overlap with our prefix, we reuse it
+      // there's a table whose content doesn't overlap with our prefix, we reuse
+      // it
       prefixes.insert(prefix);
       (*table_id, false)
     } else {

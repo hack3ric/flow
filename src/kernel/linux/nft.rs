@@ -545,8 +545,9 @@ pub(crate) fn range_stmt<'a>(
       .filter_map(|(a, b)| (a <= max).then_some(if b <= max { a..=b } else { a..=max }))
       .map(|x| {
         let (start, end) = x.into_inner();
-        // HACK: Does nftables itself support 64-bit integers? We shrink it for now.
-        // But most of the matching expressions is smaller than 32 bits anyway.
+        // HACK: Does nftables itself support 64-bit integers? We shrink it for
+        // now. But most of the matching expressions is smaller than 32 bits
+        // anyway.
         let expr = if start == end {
           Number(start as u32)
         } else {

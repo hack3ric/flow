@@ -160,7 +160,8 @@ impl Display for Flowspec {
 
 impl PartialEq for Flowspec {
   fn eq(&self, other: &Self) -> bool {
-    // ComponentStore's PartialEq only compares kind, so manually implement instead
+    // ComponentStore's PartialEq only compares kind, so manually implement
+    // instead
     self.afi == other.afi
       && self.inner.len() == other.inner.len()
       && self.inner.iter().zip(other.inner.iter()).all(|(a, b)| a.0 == b.0)
