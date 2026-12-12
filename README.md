@@ -131,7 +131,7 @@ $ FLOW_BIRD_PATH=/path/to/my/bird FLOW_EXABGP_PATH=/path/to/my/exabgp cargo <...
 ## Future Work
 
 - **Programmatic handling**: custom traffic filter actions and route handling (not limited to flowspecs)
-- [**Validation procedure**](https://www.rfc-editor.org/rfc/rfc8955.html#name-validation-procedure): currently this can be done from the connecting BGP speaker, but for the sake of completeness and also future programmability it should also be done here
+- [**Validation procedure**](https://www.rfc-editor.org/rfc/rfc8955.html#name-validation-procedure): currently this can (and should) be done from the connecting BGP speaker, but for the sake of completeness and also future programmability it could also be done here
 - **VPN routes and VRF redirection**: does not have many knowledge right now, but certainly doable
 - **\*BSD support**: provide an alternative to Linux; first FreeBSD (that uses `pf` and reuse existing rtnetlink code), and then OpenBSD ([route(4)](https://man.openbsd.org/route.4))
 
