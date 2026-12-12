@@ -1,7 +1,7 @@
 pub(crate) mod nft;
 
 use super::rtnl::{RtNetlink, RtNetlinkArgs};
-use super::{Kernel, Result};
+use super::{Kernel, KernelEvent, Result};
 use crate::bgp::flow::Flowspec;
 use crate::bgp::route::RouteInfo;
 use clap::Args;
@@ -123,13 +123,18 @@ impl Kernel for Linux {
     }
   }
 
-  async fn process(&mut self) -> Result<()> {
-    if let Some(rtnl) = &mut self.rtnl {
-      rtnl.process().await
-    } else {
-      // TODO: should wait for self.rtnl to fill and exec rtnl.process()
-      pending().await
+  async fn next_event(&mut self) -> KernelEvent {
+    match &mut self.rtnl {
+      Some(rtnl) => rtnl.next_event().await,
+      None => pending().await,
     }
+  }
+
+  async fn process(&mut self, event: KernelEvent) -> Result<()> {
+    if let Some(rtnl) = &mut self.rtnl {
+      rtnl.process(event).await?;
+    }
+    Ok(())
   }
 
   async fn terminate(self) {

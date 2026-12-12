@@ -1,4 +1,4 @@
-use super::{Kernel, Result};
+use super::{Kernel, KernelEvent, Result};
 use crate::bgp::flow::Flowspec;
 use crate::net::{Afi, IpPrefix};
 use crate::util::grace;
@@ -167,11 +167,7 @@ impl<K: Kernel> RtNetlink<K> {
     self.routes.is_empty()
   }
 
-  // route & addr change: check if next hop in changed prefix
-  // rule change: full update for AF
-  // link change: full update
-  // scan timer triggered: full update
-  pub async fn process(&mut self) -> Result<()> {
+  pub async fn next_event(&mut self) -> KernelEvent {
     use NetlinkPayload::*;
     use RouteNetlinkMessage::*;
     use RouteType::*;
@@ -202,44 +198,31 @@ impl<K: Kernel> RtNetlink<K> {
         .unwrap_or_else(|| af_to_wildcard(msg.header.address_family))
     }
 
-    select! {
-      _ = self.timer.tick() => {
-        trace!("rtnetlink: timer tick");
-        self.process_all().await
-      }
-      Some((msg, _)) = self.msgs.next() => {
-        // TODO: aggregate multiple messages
-        match msg.payload {
-          InnerMessage(msg) => {
-            match msg {
-              NewRoute(msg) | DelRoute(msg) if !matches!(msg.header.kind, Local | Broadcast | Anycast | Multicast) => {
-                let prefix = route_msg_dst_prefix(msg);
-                trace!("rtnetlink: route to {prefix:?} changed");
-                self.process_prefix(prefix).await
-              }
-              NewRule(msg) | DelRule(msg) => {
-                trace!("rtnetlink: rule changed: {msg:?}");
-                self.process_prefix(af_to_wildcard(msg.header.family)).await
-              }
-              _ => Ok(()),
+    loop {
+      select! {
+        _ = self.timer.tick() => return KernelEvent::Rescan,
+        Some((msg, _)) = self.msgs.next() => {
+          let InnerMessage(msg) = msg.payload else { continue };
+          let prefix = match msg {
+            NewRoute(msg) | DelRoute(msg) if !matches!(msg.header.kind, Local | Broadcast | Anycast | Multicast) => {
+              route_msg_dst_prefix(msg)
             }
-          }
-          _ => Ok(()),
+            NewRule(msg) | DelRule(msg) => af_to_wildcard(msg.header.family),
+            _ => continue,
+          };
+          trace!("rtnetlink: routes for {prefix:?} changed");
+          return KernelEvent::RouteChanged(prefix);
         }
       }
     }
   }
 
-  async fn process_prefix(&mut self, prefix: IpPrefix) -> Result<()> {
-    Self::process_iter(
-      &self.handle,
-      self.routes.values_mut().filter(|x| prefix.contains(x.next_hop)),
-    )
-    .await
-  }
-
-  async fn process_all(&mut self) -> Result<()> {
-    Self::process_iter(&self.handle, self.routes.values_mut()).await
+  pub async fn process(&mut self, event: KernelEvent) -> Result<()> {
+    let iter = self.routes.values_mut().filter(|entry| match event {
+      KernelEvent::RouteChanged(prefix) => prefix.contains(entry.next_hop),
+      KernelEvent::Rescan => true,
+    });
+    Self::process_iter(&self.handle, iter).await
   }
 
   async fn process_iter(handle: &Handle, iter: impl Iterator<Item = &mut RouteEntry>) -> Result<()> {

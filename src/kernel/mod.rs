@@ -13,10 +13,17 @@ mod rtnl;
 
 use crate::bgp::flow::Flowspec;
 use crate::bgp::route::RouteInfo;
+use crate::net::IpPrefix;
 use serde::{Deserialize, Serialize};
 use std::future::{Future, pending, ready};
 use strum::Display;
 use thiserror::Error;
+
+#[derive(Debug, Clone, Copy)]
+pub enum KernelEvent {
+  RouteChanged(IpPrefix),
+  Rescan,
+}
 
 /// Interface between BGP flowspec and the OS.
 pub trait Kernel: Sized {
@@ -34,10 +41,13 @@ pub trait Kernel: Sized {
   /// Remove a flowspec from kernel using previously returned handle.
   fn remove(&mut self, handle: &Self::Handle) -> impl Future<Output = ()>;
 
-  /// Process notifications from kernel, timers, etc.
-  fn process(&mut self) -> impl Future<Output = Result<()>> {
+  /// Wait for a notification or timer. This wait can be cancelled by select!.
+  fn next_event(&mut self) -> impl Future<Output = KernelEvent> {
     pending()
   }
+
+  /// Apply kernel changes after the event has been selected.
+  fn process(&mut self, event: KernelEvent) -> impl Future<Output = Result<()>>;
 
   /// Drops the kernel interface and do asynchronous cleanups.
   fn terminate(self) -> impl Future<Output = ()> {
@@ -91,11 +101,19 @@ impl Kernel for KernelAdapter {
     }
   }
 
-  async fn process(&mut self) -> Result<()> {
+  async fn next_event(&mut self) -> KernelEvent {
     match self {
       Self::Noop => pending().await,
       #[cfg(linux)]
-      Self::Linux(linux) => linux.process().await,
+      Self::Linux(linux) => linux.next_event().await,
+    }
+  }
+
+  async fn process(&mut self, _event: KernelEvent) -> Result<()> {
+    match self {
+      Self::Noop => Ok(()),
+      #[cfg(linux)]
+      Self::Linux(linux) => linux.process(_event).await,
     }
   }
 

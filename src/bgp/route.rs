@@ -89,8 +89,12 @@ impl Routes {
     self.kernel.remove(&handle).await;
   }
 
-  pub async fn process(&mut self) -> kernel::Result<()> {
-    self.kernel.process().await
+  pub async fn next_event(&mut self) -> kernel::KernelEvent {
+    self.kernel.next_event().await
+  }
+
+  pub async fn process(&mut self, event: kernel::KernelEvent) -> kernel::Result<()> {
+    self.kernel.process(event).await
   }
 
   pub fn print(&self, verbosity: LevelFilter) {

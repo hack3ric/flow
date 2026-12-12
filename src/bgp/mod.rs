@@ -138,7 +138,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
       Established { stream, timers, .. } => select! {
         frame = self.reader.read_frame(stream) => Ok(SessionEvent::Message(frame?)),
         inst = Timers::next_tick(timers) => Ok(SessionEvent::Tick(inst)),
-        result = self.routes.process() => Ok(SessionEvent::Kernel(result)),
+        event = self.routes.next_event() => Ok(SessionEvent::Kernel(event)),
       },
     }
   }
@@ -249,9 +249,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
         Idle | Connect | Active | OpenSent { .. } => unreachable!("timer event in state without timers"),
       },
-      SessionEvent::Kernel(result) => {
+      SessionEvent::Kernel(event) => {
         debug_assert!(matches!(self.state, Established { .. }));
-        result?;
+        self.routes.process(event).await?;
       }
     }
     Ok(())
@@ -266,7 +266,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 pub enum SessionEvent {
   Message(Vec<u8>),
   Tick(Instant),
-  Kernel(kernel::Result<()>),
+  Kernel(kernel::KernelEvent),
 }
 
 #[derive(Debug)]
