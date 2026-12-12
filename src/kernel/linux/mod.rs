@@ -45,7 +45,12 @@ impl Kernel for Linux {
   ) -> Result<Self::Handle> {
     let mut total = 1usize;
     let (info_stmts, rt_info) = info
-      .to_nft_stmts(spec.afi(), spec.dst_prefix(), &mut self.rtnl, &self.rtnl_args)
+      .to_nft_stmts(spec.afi(), || {
+        self
+          .rtnl
+          .get_or_insert_with(|| RtNetlink::new(self.rtnl_args.clone()).unwrap())
+          .next_table_for(spec.dst_prefix())
+      })
       .map(|(a, b)| (Some(a), b))
       .unwrap_or_default();
     let base = spec

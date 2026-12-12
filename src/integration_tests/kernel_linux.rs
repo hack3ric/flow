@@ -88,7 +88,14 @@ async fn test_redirect_to_ip() -> anyhow::Result<()> {
   let dummy_id = create_dummy_link(&handle, "10.128.128.254/24".parse()?).await?;
   let (name, (_g1, bird, chans, _g2)) = run_kernel_test_bird(table_id, [
     "flow4 { dst 172.20.0.0/16; } { bgp_ext_community.add((unknown 0x000c, 10.128.128.1, 0)); }",
-    "flow4 { dst 172.21.0.0/16; } { bgp_ext_community.add((unknown 0x000c, 10.128.128.1, 0)); }",
+    // The redirect overrides T=1, a zero rate and DSCP marking.
+    "flow4 { dst 172.21.0.0/16; } {
+      bgp_ext_community.add((unknown 0x010c, 10.128.128.1, 0));
+      bgp_ext_community.add((unknown 0x8007, 0, 1));
+      bgp_ext_community.add((unknown 0x8006, 0, 0));
+      bgp_ext_community.add((unknown 0x8009, 0, 15));
+    }",
+    "flow4 { dst 172.20.0.0/15; } { bgp_ext_community.add((unknown 0x8006, 0, 0)); }",
   ])
   .await?;
 
@@ -113,7 +120,8 @@ async fn test_redirect_to_ip() -> anyhow::Result<()> {
       prefix_stmt("daddr", "172.21.0.0/16".parse()?).unwrap(),
       mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
       ACCEPT,
-    ]
+    ],
+    vec![prefix_stmt("daddr", "172.20.0.0/15".parse()?).unwrap(), DROP],
   ]);
 
   let ip_rule_exp = make_ip_rule_mark(IpVersion::V4, 100, table_id, table_id);

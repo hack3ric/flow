@@ -1,7 +1,5 @@
-use super::Linux;
 use crate::bgp::flow::{Bitmask, BitmaskFlags, Component, ComponentKind, Flowspec, Numeric, NumericFlags, Op, Ops};
-use crate::bgp::route::{ExtCommunity, Ipv6ExtCommunity, RouteInfo, TrafficFilterAction, TrafficFilterActionKind};
-use crate::kernel::rtnl::{RtNetlink, RtNetlinkArgs};
+use crate::bgp::route::{ExtCommunity, Ipv6ExtCommunity, RouteInfo, TrafficFilterAction};
 use crate::kernel::{Error, Result};
 use crate::net::{Afi, IpPrefix};
 use crate::util::{Intersect, TruthTable, grace};
@@ -16,11 +14,10 @@ use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec, smallvec_inline};
 use std::borrow::Cow;
 use std::cmp::{Ordering, min};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::marker::PhantomData;
-use std::mem::replace;
 use std::net::IpAddr;
-use std::ops::{Not, RangeInclusive};
+use std::ops::RangeInclusive;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Nftables {
@@ -306,88 +303,79 @@ impl RouteInfo<'_> {
   pub(super) fn to_nft_stmts(
     &self,
     afi: Afi,
-    prefix: IpPrefix,
-    rtnl: &mut Option<RtNetlink<Linux>>,
-    rtnl_args: &RtNetlinkArgs,
+    redirect_table: impl FnOnce() -> u32,
   ) -> Option<(StatementBranch<'static>, Option<(IpAddr, u32)>)> {
-    let set = (self.ext_comm.iter().copied())
+    use TrafficFilterAction::*;
+
+    let mut redirect = None;
+    let mut byte_rate = None;
+    let mut packet_rate = None;
+    let mut marking = None;
+    let (mut terminal, mut sample) = (true, false);
+    let actions = self
+      .ext_comm
+      .iter()
+      .copied()
       .filter_map(ExtCommunity::action)
-      .chain(self.ipv6_ext_comm.iter().copied().filter_map(Ipv6ExtCommunity::action))
-      .map(|x| (x.kind(), x))
-      .collect::<BTreeMap<_, _>>();
-    let mut terminal = set
-      .get(&TrafficFilterActionKind::TrafficAction)
-      .map(|x| {
-        let &TrafficFilterAction::TrafficAction { terminal, .. } = x else {
-          unreachable!()
-        };
-        terminal
-      })
-      .unwrap_or(true);
-    let mut last_term = false;
-    let mut rt_info = None;
-    let mut result = set
-      .into_values()
-      .map(move |x| x.to_nft_stmts(afi, prefix, rtnl, rtnl_args))
-      .map(|(x, r, term)| {
-        term.then(|| terminal = false);
-        rt_info = r;
-        (x, replace(&mut last_term, term))
-      })
-      .map_while(|(x, term)| term.not().then_some(x))
-      .filter(|x| !x.is_empty())
-      .collect::<StatementBranch>();
-    if terminal {
-      let ll = result.last().and_then(|x| x.last());
-      if ll.is_some_and(|x| *x == ACCEPT || *x == DROP) || ll.is_none() {
-        result.push(smallvec_inline![ACCEPT]);
-      } else {
-        result.last_mut().unwrap().push(ACCEPT);
+      .chain(self.ipv6_ext_comm.iter().copied().filter_map(Ipv6ExtCommunity::action));
+    for action in actions {
+      match action {
+        RedirectToIp { ip, copy } => redirect = Some((ip, copy)),
+        TrafficRateBytes { rate, .. } => byte_rate = Some(rate),
+        TrafficRatePackets { rate, .. } => packet_rate = Some(rate),
+        TrafficMarking { dscp } => marking = Some(dscp),
+        TrafficAction { terminal: t, sample: s } => (terminal, sample) = (t, s),
+        RtRedirect { .. } | RtRedirectIpv6 { .. } => {} // VRF redirection is unsupported.
       }
     }
-    result.is_empty().not().then_some((result, rt_info))
-  }
-}
 
-impl TrafficFilterAction {
-  fn to_nft_stmts(
-    self,
-    afi: Afi,
-    prefix: IpPrefix,
-    rtnl: &mut Option<RtNetlink<Linux>>,
-    rtnl_args: &RtNetlinkArgs,
-  ) -> (StatementBlock<'static>, Option<(IpAddr, u32)>, bool) {
-    use TrafficFilterAction::*;
-    let action = match self {
-      TrafficRateBytes { rate, .. } | TrafficRatePackets { rate, .. } if rate <= 0. || rate.is_nan() => {
-        return (smallvec_inline![DROP], None, true);
+    let mut rules = StatementBranch::new();
+    let mut block = StatementBlock::new();
+    let log = sample.then(|| stmt::Statement::Log(Some(stmt::Log::new(None))));
+
+    // draft-ietf-idr-flowspec-redirect-ip-16 Section 2.2.2: redirect always
+    // terminates. A copy leaves the original subject to the remaining actions
+    // and the T bit.
+    if let Some((ip, copy)) = redirect {
+      if !copy {
+        let table_id = redirect_table();
+        block.extend(log);
+        block.push(mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)));
+        block.push(ACCEPT);
+        return Some((smallvec_inline![block], Some((ip, table_id))));
       }
-      TrafficRateBytes { rate, .. } => smallvec![make_limit(true, rate, "bytes", "second"), DROP],
-      TrafficRatePackets { rate, .. } => smallvec![make_limit(true, rate, "packets", "second"), DROP],
-      TrafficAction { sample: true, .. } => smallvec_inline![stmt::Statement::Log(Some(stmt::Log::new(None))),],
-      TrafficAction { .. } => SmallVec::new_const(),
-      RtRedirect { .. } | RtRedirectIpv6 { .. } => SmallVec::new_const(), // redirect is not supported at the moment
-      TrafficMarking { dscp } => smallvec_inline![mangle_stmt(
-        make_payload_field(if afi == Afi::Ipv4 { "ip" } else { "ip6" }, "dscp"),
-        Number(dscp.into())
-      )],
-      RedirectToIp { ip, copy: true } => smallvec_inline![stmt::Statement::Dup(stmt::Dup {
+      block.push(stmt::Statement::Dup(stmt::Dup {
         addr: Str(ip.to_string().into()),
         dev: None,
-      })],
-      RedirectToIp { ip, copy: false } => {
-        let rtnl = if let Some(rtnl) = rtnl {
-          rtnl
-        } else {
-          let new = RtNetlink::new(rtnl_args.clone()).unwrap();
-          rtnl.get_or_insert(new)
-        };
-        let table_id = rtnl.next_table_for(prefix);
-        let result = smallvec_inline![mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id))];
-        return (result, Some((ip, table_id)), false);
+      }));
+    }
+
+    for (rate, unit) in [(byte_rate, "bytes"), (packet_rate, "packets")] {
+      let Some(rate) = rate else { continue };
+      if rate <= 0. || rate.is_nan() {
+        block.push(DROP);
+        rules.push(block);
+        return Some((rules, None));
       }
-    };
-    (action, None, false)
+      // Only excess traffic hits this drop. Under-limit packets continue in the
+      // next rule.
+      block.push(make_limit(true, rate, unit, "second"));
+      block.push(DROP);
+      rules.push(std::mem::take(&mut block));
+    }
+
+    block.extend(log);
+    if let Some(dscp) = marking {
+      let protocol = if afi == Afi::Ipv4 { "ip" } else { "ip6" };
+      block.push(mangle_stmt(make_payload_field(protocol, "dscp"), Number(dscp.into())));
+    }
+    if terminal {
+      block.push(ACCEPT);
+    }
+    if !block.is_empty() {
+      rules.push(block);
+    }
+    (!rules.is_empty()).then_some((rules, None))
   }
 }
 
@@ -698,7 +686,78 @@ fn is_sorted_ranges_always_true<'a>(ranges: impl IntoIterator<Item = &'a RangeIn
 #[cfg(test)]
 mod tests {
   use super::*;
+  use TrafficFilterAction::*;
   use test_case::test_case;
+
+  fn action_rules(actions: &[TrafficFilterAction]) -> (StatementBranch<'static>, Option<(IpAddr, u32)>) {
+    let mut info = RouteInfo::default();
+    for action in actions {
+      match action.into_ext_comm() {
+        either::Either::Left(comm) => info.ext_comm.insert(comm),
+        either::Either::Right(comm) => info.ipv6_ext_comm.insert(comm),
+      };
+    }
+    info.to_nft_stmts(Afi::Ipv4, || 234).unwrap()
+  }
+
+  #[test_case(true, 0.)]
+  #[test_case(false, 100.)]
+  fn redirect_terminates_before_policing_and_marking(terminal: bool, rate: f32) {
+    let ip = "192.0.2.1".parse().unwrap();
+    let (rules, route) = action_rules(&[
+      RedirectToIp { ip, copy: false },
+      TrafficAction { terminal, sample: true },
+      TrafficRateBytes { desc: 0, rate },
+      TrafficRatePackets { desc: 0, rate },
+      TrafficMarking { dscp: 15 },
+    ]);
+    assert_eq!(route, Some((ip, 234)));
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].as_slice(), [
+      stmt::Statement::Log(Some(stmt::Log::new(None))),
+      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(234)),
+      ACCEPT,
+    ]);
+  }
+
+  #[test_case(false)]
+  #[test_case(true)]
+  fn copy_precedes_original_actions_and_respects_terminal(terminal: bool) {
+    let (rules, route) = action_rules(&[
+      RedirectToIp { ip: "192.0.2.1".parse().unwrap(), copy: true },
+      TrafficRateBytes { desc: 0, rate: 1000. },
+      TrafficRatePackets { desc: 0, rate: 100. },
+      TrafficMarking { dscp: 15 },
+      TrafficAction { terminal, sample: false },
+    ]);
+    assert_eq!(route, None);
+    assert_eq!(rules.len(), 3);
+    assert_eq!(rules[0].as_slice(), [
+      stmt::Statement::Dup(stmt::Dup { addr: Str("192.0.2.1".into()), dev: None }),
+      make_limit(true, 1000., "bytes", "second"),
+      DROP,
+    ]);
+    assert_eq!(rules[1].as_slice(), [make_limit(true, 100., "packets", "second"), DROP]);
+    let mut expected = vec![mangle_stmt(make_payload_field("ip", "dscp"), Number(15))];
+    if terminal {
+      expected.push(ACCEPT);
+    }
+    assert_eq!(rules[2].as_slice(), expected);
+  }
+
+  #[test]
+  fn copy_before_unconditional_drop() {
+    let (rules, route) = action_rules(&[
+      RedirectToIp { ip: "192.0.2.1".parse().unwrap(), copy: true },
+      TrafficRatePackets { desc: 0, rate: 0. },
+    ]);
+    assert_eq!(route, None);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].as_slice(), [
+      stmt::Statement::Dup(stmt::Dup { addr: Str("192.0.2.1".into()), dev: None }),
+      DROP,
+    ]);
+  }
 
   #[test_case(false, "::1:1234:5678:0:0/96", 60, &[(252, 4, 1), (256, 32, 0x12345678)])]
   #[test_case(true, "ab:cdef:1234:5600::/56", 8, &[(72, 24, 0xabcdef), (96, 24, 0x123456)])]
