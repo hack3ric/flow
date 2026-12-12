@@ -494,41 +494,38 @@ impl UpdateMessage<'static> {
           }
 
           Some(PathAttr::AsPath) => {
-            if len != 0 {
-              let mut seg_reader = take(&mut pattrs_reader, len.into());
-              while let Ok(seg_type) = seg_reader.read_u8().await {
-                let Some(seg_type) = AsSegmentKind::from_repr(seg_type) else {
-                  error!("unknown AS_PATH segment type: {seg_type}");
-                  discard(seg_reader).await?;
-                  withdraw.get_or_insert(MalformedAsPath);
-                  break;
-                };
-                let as_len = seg_reader.read_u8().await?;
-                if u16::from(as_len) != len / 4 {
-                  discard(seg_reader).await?;
-                  withdraw.get_or_insert(MalformedAsPath);
-                  break;
-                }
-                let mut seq = SmallVec::with_capacity(as_len.into());
-                let mut as_path_reader = take(&mut seg_reader, (as_len * 4).into());
-                let mut count = 0;
-                while let Ok(asn) = as_path_reader.read_u32().await {
-                  seq.push(asn);
-                  count += 1;
-                }
-                if count != as_len {
-                  discard(seg_reader).await?;
-                  withdraw.get_or_insert(MalformedAsPath);
-                  break;
-                }
-                let seg = match seg_type {
-                  AsSegmentKind::Set => AsSegment::Set(seq.into_iter().collect()),
-                  AsSegmentKind::Sequence => AsSegment::Sequence(seq),
-                  AsSegmentKind::ConfedSequence => AsSegment::ConfedSequence(seq),
-                  AsSegmentKind::ConfedSet => AsSegment::ConfedSet(seq.into_iter().collect()),
-                };
-                result.route_info.as_path.push(seg);
+            let mut path = take(&mut pattrs_reader, len.into());
+            while path.limit() != 0 {
+              if path.limit() < 2 {
+                discard(path).await?;
+                withdraw.get_or_insert(MalformedAsPath);
+                break;
               }
+              let seg_type = path.read_u8().await?;
+              let Some(seg_type) = AsSegmentKind::from_repr(seg_type) else {
+                error!("unknown AS_PATH segment type: {seg_type}");
+                discard(path).await?;
+                withdraw.get_or_insert(MalformedAsPath);
+                break;
+              };
+              // The segment length counts four-octet ASNs within this attribute.
+              let count = path.read_u8().await?;
+              if count == 0 || u64::from(count) * 4 > path.limit() {
+                discard(path).await?;
+                withdraw.get_or_insert(MalformedAsPath);
+                break;
+              }
+              let mut seq = SmallVec::with_capacity(count.into());
+              for _ in 0..count {
+                seq.push(path.read_u32().await?);
+              }
+              let seg = match seg_type {
+                AsSegmentKind::Set => AsSegment::Set(seq.into_iter().collect()),
+                AsSegmentKind::Sequence => AsSegment::Sequence(seq),
+                AsSegmentKind::ConfedSequence => AsSegment::ConfedSequence(seq),
+                AsSegmentKind::ConfedSet => AsSegment::ConfedSet(seq.into_iter().collect()),
+              };
+              result.route_info.as_path.push(seg);
             }
           }
 
@@ -1085,8 +1082,69 @@ pub enum UpdateError<'a> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::bgp::Error;
+  use smallvec::smallvec;
   use std::task::Poll;
   use tokio::io::{AsyncWriteExt, duplex};
+
+  async fn read_update_with_as_path(path: &[u8]) -> Result<UpdateMessage<'static>> {
+    let mut buf = vec![0, 0]; // No withdrawn routes
+    extend_with_u16_len(&mut buf, |buf| {
+      buf.extend([PF_WELL_KNOWN, PathAttr::Origin as u8, 1, Origin::Igp as u8]);
+      buf.extend([PF_WELL_KNOWN | PF_EXT_LEN, PathAttr::AsPath as u8]);
+      extend_with_u16_len(buf, |buf| buf.extend_from_slice(path));
+      buf.extend([PF_WELL_KNOWN, PathAttr::NextHop as u8, 4, 192, 0, 2, 1]);
+    });
+    buf.extend([24, 192, 0, 2]);
+    UpdateMessage::read(&mut &buf[..]).await
+  }
+
+  #[tokio::test]
+  async fn as_path_segments() -> anyhow::Result<()> {
+    assert!(read_update_with_as_path(&[]).await?.route_info.as_path.is_empty());
+    let msg = read_update_with_as_path(&[
+      3, 1, 0, 0, 0xfd, 0xe8, // AS_CONFED_SEQUENCE
+      2, 2, 0, 0, 0xfd, 0xe9, 0, 1, 0, 0, // AS_SEQUENCE
+    ])
+    .await?;
+    assert_eq!(
+      msg.route_info.as_path.as_slice(),
+      [
+        AsSegment::ConfedSequence(smallvec![65000]),
+        AsSegment::Sequence(smallvec![65001, 65536])
+      ]
+    );
+    assert!(msg.old_nlri.is_some());
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn as_path_max_segment_length() -> anyhow::Result<()> {
+    let segment = AsSegment::Sequence((1..=255).collect());
+    let mut path = Vec::new();
+    segment.write(&mut path);
+    let msg = read_update_with_as_path(&path).await?;
+    assert_eq!(msg.route_info.as_path.as_slice(), [segment]);
+    assert_eq!(usize::from(msg.route_info.as_path[0].bytes_len()), path.len());
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn malformed_as_path_withdraws_announced_prefix() {
+    for path in [
+      &[2][..],                     // Missing count
+      &[2, 0],                      // Empty segment
+      &[2, 1, 0, 0, 0xfd],          // Truncated ASN
+      &[5, 1, 0, 0, 0xfd, 0xe8],    // Unknown segment type
+      &[2, 1, 0, 0, 0xfd, 0xe8, 2], // Incomplete second segment
+    ] {
+      let error = read_update_with_as_path(path).await.unwrap_err();
+      assert!(
+        matches!(error, Error::Withdraw(MalformedAsPath, ref nlris) if nlris.len() == 1),
+        "{path:?}: {error:?}"
+      );
+    }
+  }
 
   #[tokio::test]
   async fn message_reader_keeps_partial_frame_when_cancelled() -> anyhow::Result<()> {

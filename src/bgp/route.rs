@@ -161,7 +161,7 @@ impl Routes {
 pub struct RouteInfo<'a> {
   pub origin: Origin,
 
-  /// AS path, stored in reverse for easy prepending.
+  /// AS path segments in wire order.
   pub as_path: SmallVec<[AsSegment; 1]>,
 
   pub comm: BTreeSet<Community>,
@@ -243,7 +243,7 @@ impl AsSegment {
   }
 
   pub fn bytes_len(&self) -> u16 {
-    (self.as_count() * 4 + 2).into()
+    u16::from(self.as_count()) * 4 + 2
   }
 }
 
@@ -314,15 +314,11 @@ impl ExtCommunity {
     Self(bytes)
   }
 
-  pub fn new_ipv4(transitive: bool, sub_kind: u8, ipv4: Ipv4Addr, local_admin: u16) -> Self {
+  fn new_ipv4(kind: [u8; 2], ipv4: Ipv4Addr, local_admin: u16) -> Self {
     let mut bytes = [0; 8];
-    bytes[0] = 1 | (1 << 7);
-    bytes[1] = sub_kind;
+    bytes[..2].copy_from_slice(&kind);
     bytes[2..6].copy_from_slice(&ipv4.octets());
     bytes[6..8].copy_from_slice(&u16::to_be_bytes(local_admin));
-    if !transitive {
-      bytes[0] |= 1 << 6;
-    }
     Self(bytes)
   }
 
@@ -538,11 +534,11 @@ impl TrafficFilterAction {
       RtRedirect { rt: GlobalAdmin::As(rt), value } => Left(ExtCommunity::new_as(true, 0x08, rt, value)),
       RtRedirect { rt: GlobalAdmin::Ipv4(rt), value } => {
         let value = value.try_into().expect("it should fit in u16");
-        Left(ExtCommunity::new_ipv4(true, 0x08, rt, value))
+        Left(ExtCommunity::new_ipv4([0x81, 0x08], rt, value))
       }
       RtRedirectIpv6 { rt, value } => Right(Ipv6ExtCommunity::new(true, 0x0d, rt, value)),
       TrafficMarking { dscp } => Left(ExtCommunity::new_as(true, 0x09, 0, (dscp & 0b111111).into())),
-      RedirectToIp { ip: IpAddr::V4(ip), copy } => Left(ExtCommunity::new_ipv4(true, 0x0c, ip, copy.into())),
+      RedirectToIp { ip: IpAddr::V4(ip), copy } => Left(ExtCommunity::new_ipv4([0x01, 0x0c], ip, copy.into())),
       RedirectToIp { ip: IpAddr::V6(ip), copy } => Right(Ipv6ExtCommunity::new(true, 0x0c, ip, copy.into())),
     }
   }
@@ -604,6 +600,31 @@ impl Display for LargeCommunity {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn ipv4_redirect_communities() {
+    use TrafficFilterAction::*;
+
+    let ip = Ipv4Addr::new(192, 0, 2, 1);
+    for (action, bytes) in [
+      (
+        RedirectToIp { ip: ip.into(), copy: false },
+        [0x01, 0x0c, 192, 0, 2, 1, 0, 0],
+      ),
+      (
+        RedirectToIp { ip: ip.into(), copy: true },
+        [0x01, 0x0c, 192, 0, 2, 1, 0, 1],
+      ),
+      (
+        RtRedirect { rt: GlobalAdmin::Ipv4(ip), value: 1234 },
+        [0x81, 0x08, 192, 0, 2, 1, 4, 210],
+      ),
+    ] {
+      let comm = action.into_ext_comm().left().unwrap();
+      assert_eq!(comm.0, bytes);
+      assert_eq!(comm.action(), Some(action));
+    }
+  }
 
   #[test]
   fn test_ext_comm() {

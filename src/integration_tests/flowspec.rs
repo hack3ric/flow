@@ -72,7 +72,7 @@ async fn test_flow_attr() -> anyhow::Result<()> {
         bgp_path.prepend(1919810);
         bgp_ext_community.add((unknown 0x8108, 1.1.1.1, 1234));
         bgp_ext_community.add((unknown 0x8006, 0, 0x453b8000));
-        bgp_ext_community.add((unknown 0x800c, 172.20.0.1, 0));
+        bgp_ext_community.add((unknown 0x010c, 172.20.0.1, 0));
       }",
       Flowspec::new_v4()
         .with(DstPrefix("10.0.0.0/8".parse()?, 0))?
