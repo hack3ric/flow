@@ -19,7 +19,6 @@ use num_integer::gcd;
 use replace_with::replace_with_or_abort;
 use route::Routes;
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cmp::min;
 use std::fmt::Display;
@@ -415,7 +414,7 @@ pub enum Error {
   #[error("remote said: {0}")]
   Remote(Notification<'static>),
   #[error("withdraw {}: {}", print_withdraw(.1.iter()), .0)]
-  Withdraw(UpdateError<'static>, SmallVec<[Nlri; 1]>),
+  Withdraw(UpdateError<'static>, Vec<Nlri>),
 
   #[error(transparent)]
   Io(#[from] io::Error),

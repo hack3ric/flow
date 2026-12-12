@@ -740,7 +740,7 @@ impl UpdateMessage<'static> {
     }
 
     if let Some(error) = withdraw {
-      let nlris: SmallVec<_> = [result.nlri, result.old_nlri, result.withdrawn, result.old_withdrawn]
+      let nlris: Vec<_> = [result.nlri, result.old_nlri, result.withdrawn, result.old_withdrawn]
         .into_iter()
         .flatten()
         .collect();
