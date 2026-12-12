@@ -182,7 +182,15 @@ impl Ord for Flowspec {
       Ordering::Equal => {}
       ord => return ord,
     }
-    self.inner.iter().map(|x| &x.0).cmp(other.inner.iter().map(|x| &x.0))
+    for (a, b) in self.components().zip(other.components()) {
+      match a.cmp(b) {
+        Ordering::Equal => {}
+        ord => return ord,
+      }
+    }
+    // RFC 8955 Appendix A: after a shared sequence, the rule with more
+    // components takes precedence over the one that ends here.
+    other.inner.len().cmp(&self.inner.len())
   }
 }
 
@@ -440,10 +448,15 @@ impl Ord for Component {
       ord => return ord,
     }
     if let (Some((ip1, off1)), Some((ip2, off2))) = (self.prefix_offset(), other.prefix_offset()) {
-      match off1.cmp(&off2) {
-        Ordering::Equal => ip1.cmp(&ip2),
-        ord => ord,
-      }
+      // RFC 8956 compares offsets first. RFC 8955 Section 5.1 gives longer
+      // prefixes precedence only when the two networks overlap.
+      off1.cmp(&off2).then_with(|| {
+        if ip1.overlaps(ip2) {
+          ip2.len().cmp(&ip1.len())
+        } else {
+          ip1.prefix().cmp(&ip2.prefix())
+        }
+      })
     } else if let (Some(ops1), Some(ops2)) = (self.numeric_ops(), other.numeric_ops()) {
       ops1.cmp(ops2)
     } else if let (Some(ops1), Some(ops2)) = (self.bitmask_ops(), other.bitmask_ops()) {
@@ -857,6 +870,40 @@ pub enum FlowError {
 mod tests {
   use super::*;
   use test_case::test_case;
+
+  #[test_case("10.0.0.0/8")]
+  #[test_case("2001:db8::/32")]
+  fn flowspec_component_precedence(dst: &str) -> anyhow::Result<()> {
+    use Component::*;
+
+    let prefix: IpPrefix = dst.parse()?;
+    let fallback = Flowspec::new(prefix.afi()).with(DstPrefix(prefix, 0))?;
+    let udp = fallback.clone().with(Protocol(Op::eq(17).into()))?;
+    let specific = udp.clone().with(DstPort(Op::eq(5000).into()))?;
+    let tcp = fallback.clone().with(Protocol(Op::eq(6).into()))?;
+
+    assert!(specific < udp);
+    assert!(udp < fallback);
+    assert!(tcp < specific);
+    assert_eq!(specific.cmp(&specific), Ordering::Equal);
+    Ok(())
+  }
+
+  #[test]
+  fn flowspec_prefix_precedence() -> anyhow::Result<()> {
+    use Component::*;
+
+    let broad = DstPrefix("10.0.0.0/8".parse()?, 0);
+    let nested = DstPrefix("10.1.0.0/16".parse()?, 0);
+    let disjoint = DstPrefix("192.0.2.0/24".parse()?, 0);
+    assert!(nested < broad);
+    assert!(broad < disjoint);
+
+    let lower_offset = SrcPrefix("2001:db8::/32".parse()?, 0);
+    let higher_offset = SrcPrefix("::1234:0:0:0:0/64".parse()?, 48);
+    assert!(lower_offset < higher_offset);
+    Ok(())
+  }
 
   #[tokio::test]
   async fn test_flowspec() -> anyhow::Result<()> {

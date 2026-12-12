@@ -30,12 +30,16 @@ use tokio::time::sleep;
 
 #[apply(test_local!)]
 async fn test_order() -> anyhow::Result<()> {
-  let (name, (_g1, _g2, chans, (_g3, sock_dir))) = run_kernel_test_bird_with_ipc_polling(0xffff0000, [
-    "flow4 { dst 10.0.0.0/9; length > 1024; } { bgp_ext_community.add((unknown 0x8006, 0, 0)); }",
-    "flow4 { dst 10.0.0.0/10; length > 1024; } { bgp_ext_community.add((unknown 0x8006, 0, 0x4c97a25c)); }",
-    "flow6 { src fdfd::/128; next header 17; } { bgp_ext_community.add((unknown 0x800c, 0, 0)); }",
-    "flow6 { dst fdfd::/16; } { bgp_ext_community.add((unknown 0x800c, 0, 0)); }",
-  ])
+  let (name, (_g1, _g2, chans, (_g3, sock_dir))) = run_kernel_test_bird_with_ipc_polling(
+    0xffff0000,
+    [
+      "flow4 { dst 10.0.0.0/9; } { bgp_ext_community.add((unknown 0x8007, 0, 0)); }",
+      "flow4 { dst 10.0.0.0/9; length > 1024; } { bgp_ext_community.add((unknown 0x8006, 0, 0)); }",
+      "flow4 { dst 10.0.0.0/10; length > 1024; } { bgp_ext_community.add((unknown 0x8006, 0, 0x4c97a25c)); }",
+      "flow6 { src fdfd::/128; next header 17; } { bgp_ext_community.add((unknown 0x800c, 0, 0)); }",
+      "flow6 { dst fdfd::/16; } { bgp_ext_community.add((unknown 0x800c, 0, 0)); }",
+    ],
+  )
   .await?;
 
   print_nft_chain(&name, &name).await?;
@@ -45,31 +49,35 @@ async fn test_order() -> anyhow::Result<()> {
   let (_, _, routes) = get_states(get_sock_path(&sock_dir)?, &mut state_buf).await?;
   close_cli(chans).await;
 
-  assert_eq!(routes.flow_len(), 4);
-  assert_eq!(result, [
-    vec![
-      prefix_stmt("daddr", "10.0.0.0/10".parse()?).unwrap(),
-      range_stmt(make_payload_field("ip", "length"), &Op::gt(1024).into(), 0xffff)?.unwrap(),
-      make_limit(true, 79500000., "bytes", "second"),
-      DROP,
-    ],
-    vec![
-      prefix_stmt("daddr", "10.0.0.0/10".parse()?).unwrap(),
-      range_stmt(make_payload_field("ip", "length"), &Op::gt(1024).into(), 0xffff)?.unwrap(),
-      ACCEPT,
-    ],
-    vec![
-      prefix_stmt("daddr", "10.0.0.0/9".parse()?).unwrap(),
-      range_stmt(make_payload_field("ip", "length"), &Op::gt(1024).into(), 0xffff)?.unwrap(),
-      DROP,
-    ],
-    vec![prefix_stmt("daddr", "fdfd::/16".parse()?).unwrap(), DROP],
-    vec![
-      prefix_stmt("saddr", "fdfd::/128".parse()?).unwrap(),
-      range_stmt(make_meta(MetaKey::L4proto), &Op::eq(17).into(), 0xff)?.unwrap(),
-      DROP,
-    ],
-  ]);
+  assert_eq!(routes.flow_len(), 5);
+  assert_eq!(
+    result,
+    [
+      vec![
+        prefix_stmt("daddr", "10.0.0.0/10".parse()?).unwrap(),
+        range_stmt(make_payload_field("ip", "length"), &Op::gt(1024).into(), 0xffff)?.unwrap(),
+        make_limit(true, 79500000., "bytes", "second"),
+        DROP,
+      ],
+      vec![
+        prefix_stmt("daddr", "10.0.0.0/10".parse()?).unwrap(),
+        range_stmt(make_payload_field("ip", "length"), &Op::gt(1024).into(), 0xffff)?.unwrap(),
+        ACCEPT,
+      ],
+      vec![
+        prefix_stmt("daddr", "10.0.0.0/9".parse()?).unwrap(),
+        range_stmt(make_payload_field("ip", "length"), &Op::gt(1024).into(), 0xffff)?.unwrap(),
+        DROP,
+      ],
+      vec![prefix_stmt("daddr", "10.0.0.0/9".parse()?).unwrap(), ACCEPT],
+      vec![prefix_stmt("daddr", "fdfd::/16".parse()?).unwrap(), DROP],
+      vec![
+        prefix_stmt("saddr", "fdfd::/128".parse()?).unwrap(),
+        range_stmt(make_meta(MetaKey::L4proto), &Op::eq(17).into(), 0xff)?.unwrap(),
+        DROP,
+      ],
+    ]
+  );
   Ok(())
 }
 
@@ -80,10 +88,13 @@ async fn test_redirect_to_ip() -> anyhow::Result<()> {
 
   let table_id = 0xffff0001;
   let dummy_id = create_dummy_link(&handle, "10.128.128.254/24".parse()?).await?;
-  let (name, (_g1, bird, chans, _g2)) = run_kernel_test_bird(table_id, [
-    "flow4 { dst 172.20.0.0/16; } { bgp_ext_community.add((unknown 0x000c, 10.128.128.1, 0)); }",
-    "flow4 { dst 172.21.0.0/16; } { bgp_ext_community.add((unknown 0x000c, 10.128.128.1, 0)); }",
-  ])
+  let (name, (_g1, bird, chans, _g2)) = run_kernel_test_bird(
+    table_id,
+    [
+      "flow4 { dst 172.20.0.0/16; } { bgp_ext_community.add((unknown 0x000c, 10.128.128.1, 0)); }",
+      "flow4 { dst 172.21.0.0/16; } { bgp_ext_community.add((unknown 0x000c, 10.128.128.1, 0)); }",
+    ],
+  )
   .await?;
 
   print_nft_chain(&name, &name).await?;
@@ -97,18 +108,21 @@ async fn test_redirect_to_ip() -> anyhow::Result<()> {
   drop(bird);
   remove_link(&handle, dummy_id).await?;
 
-  assert_eq!(nft_stmts, [
-    vec![
-      prefix_stmt("daddr", "172.20.0.0/16".parse()?).unwrap(),
-      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
-      ACCEPT,
-    ],
-    vec![
-      prefix_stmt("daddr", "172.21.0.0/16".parse()?).unwrap(),
-      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
-      ACCEPT,
+  assert_eq!(
+    nft_stmts,
+    [
+      vec![
+        prefix_stmt("daddr", "172.20.0.0/16".parse()?).unwrap(),
+        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
+        ACCEPT,
+      ],
+      vec![
+        prefix_stmt("daddr", "172.21.0.0/16".parse()?).unwrap(),
+        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
+        ACCEPT,
+      ]
     ]
-  ]);
+  );
 
   let ip_rule_exp = make_ip_rule_mark(IpVersion::V4, 100, table_id, table_id);
   println!("> ip rule = {ip_rules:?}");
@@ -142,10 +156,13 @@ async fn test_redirect_to_ipv6() -> anyhow::Result<()> {
 
   let table_id = 0xffff0002;
   let dummy_id = create_dummy_link(&handle, "fc64::1/64".parse()?).await?;
-  let (name, (_g1, exabgp, chans, _g2)) = run_kernel_test_exabgp(table_id, [
-    "match { destination fc00::/16; } then { redirect-to-nexthop-ietf fc64::ffff; }",
-    "match { destination fc65:6565::/32; } then { redirect-to-nexthop-ietf fc64::2333; }",
-  ])
+  let (name, (_g1, exabgp, chans, _g2)) = run_kernel_test_exabgp(
+    table_id,
+    [
+      "match { destination fc00::/16; } then { redirect-to-nexthop-ietf fc64::ffff; }",
+      "match { destination fc65:6565::/32; } then { redirect-to-nexthop-ietf fc64::2333; }",
+    ],
+  )
   .await?;
 
   print_nft_chain(&name, &name).await?;
@@ -159,18 +176,21 @@ async fn test_redirect_to_ipv6() -> anyhow::Result<()> {
   drop(exabgp);
   remove_link(&handle, dummy_id).await?;
 
-  assert_eq!(nft_stmts, [
-    vec![
-      prefix_stmt("daddr", "fc65:6565::/32".parse()?).unwrap(),
-      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
-      ACCEPT,
-    ],
-    vec![
-      prefix_stmt("daddr", "fc00::/16".parse()?).unwrap(),
-      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
-      ACCEPT,
-    ],
-  ]);
+  assert_eq!(
+    nft_stmts,
+    [
+      vec![
+        prefix_stmt("daddr", "fc00::/16".parse()?).unwrap(),
+        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
+        ACCEPT,
+      ],
+      vec![
+        prefix_stmt("daddr", "fc65:6565::/32".parse()?).unwrap(),
+        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
+        ACCEPT,
+      ],
+    ]
+  );
 
   let ip_rule_exp = make_ip_rule_mark(IpVersion::V6, 100, table_id, table_id);
   println!("> ip rule = {ip_rules:?}");
@@ -204,10 +224,13 @@ async fn test_ipv4_redirect_to_ipv6() -> anyhow::Result<()> {
 
   let table_id = 0xffff0003;
   let dummy_id = create_dummy_link(&handle, "fc65::1/64".parse()?).await?;
-  let (name, (_g1, exabgp, chans, _g2)) = run_kernel_test_exabgp(table_id, [
-    "match { destination 172.17.254.192/26; } then { redirect-to-nexthop-ietf fc65::ffff; }",
-    "match { destination 192.0.2.0/27; } then { redirect-to-nexthop-ietf fc65::2333; }",
-  ])
+  let (name, (_g1, exabgp, chans, _g2)) = run_kernel_test_exabgp(
+    table_id,
+    [
+      "match { destination 172.17.254.192/26; } then { redirect-to-nexthop-ietf fc65::ffff; }",
+      "match { destination 192.0.2.0/27; } then { redirect-to-nexthop-ietf fc65::2333; }",
+    ],
+  )
   .await?;
 
   print_nft_chain(&name, &name).await?;
@@ -221,18 +244,21 @@ async fn test_ipv4_redirect_to_ipv6() -> anyhow::Result<()> {
   drop(exabgp);
   remove_link(&handle, dummy_id).await?;
 
-  assert_eq!(nft_stmts, [
-    vec![
-      prefix_stmt("daddr", "192.0.2.0/27".parse()?).unwrap(),
-      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
-      ACCEPT,
-    ],
-    vec![
-      prefix_stmt("daddr", "172.17.254.192/26".parse()?).unwrap(),
-      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
-      ACCEPT,
-    ],
-  ]);
+  assert_eq!(
+    nft_stmts,
+    [
+      vec![
+        prefix_stmt("daddr", "172.17.254.192/26".parse()?).unwrap(),
+        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
+        ACCEPT,
+      ],
+      vec![
+        prefix_stmt("daddr", "192.0.2.0/27".parse()?).unwrap(),
+        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
+        ACCEPT,
+      ],
+    ]
+  );
 
   let ip_rule_exp = make_ip_rule_mark(IpVersion::V4, 100, table_id, table_id);
   println!("> ip rule = {ip_rules:?}");
@@ -281,11 +307,14 @@ async fn test_ignored_routes() -> anyhow::Result<()> {
     handle.route().add(msg).execute().await?;
   }
 
-  let (name, (_g1, exabgp, chans, _g2)) = run_kernel_test_exabgp(table_id, [
-    "match { destination 172.17.254.192/26; } then { redirect-to-nexthop-ietf 192.0.2.128; }",
-    "match { destination 192.0.2.0/27; } then { redirect-to-nexthop-ietf fc99::2333; }",
-    "match { destination fc42::/32; } then { redirect-to-nexthop-ietf fc99::6666; }",
-  ])
+  let (name, (_g1, exabgp, chans, _g2)) = run_kernel_test_exabgp(
+    table_id,
+    [
+      "match { destination 172.17.254.192/26; } then { redirect-to-nexthop-ietf 192.0.2.128; }",
+      "match { destination 192.0.2.0/27; } then { redirect-to-nexthop-ietf fc99::2333; }",
+      "match { destination fc42::/32; } then { redirect-to-nexthop-ietf fc99::6666; }",
+    ],
+  )
   .await?;
 
   print_nft_chain(&name, &name).await?;
@@ -313,23 +342,26 @@ async fn test_ignored_routes() -> anyhow::Result<()> {
     handle.route().del(msg).execute().await?;
   }
 
-  assert_eq!(nft_stmts, [
-    vec![
-      prefix_stmt("daddr", "192.0.2.0/27".parse()?).unwrap(),
-      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
-      ACCEPT,
-    ],
-    vec![
-      prefix_stmt("daddr", "172.17.254.192/26".parse()?).unwrap(),
-      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
-      ACCEPT,
-    ],
-    vec![
-      prefix_stmt("daddr", "fc42::/32".parse()?).unwrap(),
-      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
-      ACCEPT,
-    ],
-  ]);
+  assert_eq!(
+    nft_stmts,
+    [
+      vec![
+        prefix_stmt("daddr", "172.17.254.192/26".parse()?).unwrap(),
+        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
+        ACCEPT,
+      ],
+      vec![
+        prefix_stmt("daddr", "192.0.2.0/27".parse()?).unwrap(),
+        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
+        ACCEPT,
+      ],
+      vec![
+        prefix_stmt("daddr", "fc42::/32".parse()?).unwrap(),
+        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)),
+        ACCEPT,
+      ],
+    ]
+  );
 
   let ip_rules_exp: Vec<_> = [IpVersion::V4, IpVersion::V6]
     .into_iter()
