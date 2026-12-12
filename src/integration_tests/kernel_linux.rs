@@ -1,4 +1,4 @@
-use super::helpers::bird::ensure_bird_2;
+use super::helpers::bird::{ensure_bird_2, ensure_bird_2_16};
 use super::helpers::cli::{CliGuard, close_cli, run_cli_with_bird, run_cli_with_exabgp};
 use super::helpers::kernel::rtnl::{create_dummy_link, get_ip_route, get_ip_rule, remove_link, route_msg_normalize};
 use super::helpers::kernel::{ensure_loopback_up, ensure_root, pick_port};
@@ -9,7 +9,8 @@ use crate::integration_tests::helpers::kernel::linux::{get_nft_stmts, print_ip_r
 use crate::integration_tests::helpers::kernel::rtnl::make_ip_rule_mark;
 use crate::ipc::{get_sock_path, get_states};
 use crate::kernel::nft::{
-  ACCEPT, DROP, make_limit, make_meta, make_payload_field, mangle_stmt, prefix_stmt, range_stmt,
+  ACCEPT, DROP, make_limit, make_match, make_meta, make_payload_field, make_payload_raw, mangle_stmt, prefix_stmt,
+  range_stmt,
 };
 use crate::net::IpPrefix;
 use clap::Parser;
@@ -394,7 +395,34 @@ async fn test_ignored_routes() -> anyhow::Result<()> {
   Ok(())
 }
 
-// TODO: test IPv6 offset
+#[apply(test_local!)]
+async fn test_ipv6_offset_bird_2_16() -> anyhow::Result<()> {
+  ensure_bird_2_16();
+  let (name, (_g1, _g2, chans, _g3)) = run_kernel_test_bird(
+    0xffff0000,
+    [
+      "flow6 { dst ::1:1234:5678:0:0/96 offset 60; } { bgp_ext_community.add((unknown 0x8006, 0, 0)); }",
+      "flow6 { src ab:cdef:1234:5600::/56 offset 8; } { bgp_ext_community.add((unknown 0x8006, 0, 0)); }",
+    ],
+  )
+  .await?;
+  let rules = get_nft_stmts(&name, &name).await?;
+  close_cli(chans).await;
+
+  let chunk = |offset, len, value| {
+    make_match(
+      nftables::stmt::Operator::EQ,
+      make_payload_raw(expr::PayloadBase::NH, offset, len),
+      Number(value),
+    )
+  };
+  assert_eq!(rules.len(), 2);
+  // nft may render the leading four bits as a masked byte.
+  assert!(rules[0].ends_with(&[chunk(256, 32, 0x12345678), DROP]));
+  assert!(rules[1].ends_with(&[chunk(72, 24, 0xabcdef), chunk(96, 24, 0x123456), DROP]));
+  Ok(())
+}
+
 // TODO: test prefix overlap
 // TODO: test rtnetlink listen to network changes
 

@@ -12,7 +12,6 @@ use nftables::helper::{
 };
 use nftables::schema::Nftables as NftablesReq;
 use nftables::{expr, schema, stmt, types};
-use num_integer::Integer;
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec, smallvec_inline};
 use std::borrow::Cow;
@@ -462,57 +461,23 @@ pub(crate) fn pattern_stmt(src: bool, pattern: IpPrefix, offset: u8) -> Option<S
 
   let mut buf = SmallVec::new_const();
 
-  buf.push(make_match(
-    stmt::Operator::EQ,
-    make_meta(expr::MetaKey::Nfproto),
-    Str("ipv6".into()),
-  ));
-
   let addr_offset = if src { 64 } else { 192 };
-  let start_32bit = offset.next_multiple_of(32);
-  let pre_rem = start_32bit - offset;
-  let end_32bit = pattern.len().prev_multiple_of(&32); // this uses num::Integer, not std
-  let post_rem = pattern.len() - end_32bit;
-
   let IpAddr::V6(ip) = pattern.prefix() else {
     unreachable!();
   };
-  if start_32bit + 32 <= end_32bit {
-    if pre_rem > 0 {
-      let num = ip.to_bits() >> (128 - start_32bit);
-      buf.push(make_match(
-        stmt::Operator::EQ,
-        make_payload_raw(expr::PayloadBase::NH, addr_offset + offset as u32, pre_rem.into()),
-        Number(num.try_into().unwrap()),
-      ));
-    }
-    for i in (start_32bit..end_32bit).step_by(32) {
-      let num = (ip.to_bits() >> (pattern.len() - 8 - i)) as u32;
-      buf.push(make_match(
-        stmt::Operator::EQ,
-        make_payload_raw(expr::PayloadBase::NH, addr_offset + i as u32, 32),
-        Number(num),
-      ));
-    }
-    if post_rem > 0 {
-      let num = ((ip.to_bits() >> (128 - pattern.len())) as u32) & (u32::MAX >> (32 - post_rem));
-      buf.push(make_match(
-        stmt::Operator::EQ,
-        make_payload_raw(expr::PayloadBase::NH, addr_offset + end_32bit as u32, post_rem.into()),
-        Number(num),
-      ));
-    }
-  } else {
-    let num = ip.to_bits() >> (128 - pattern.len());
+
+  // Split at 32-bit boundaries so every nftables comparison fits in a u32.
+  // IPv6 offsets count from the most significant bit of the full address.
+  let mut start = offset;
+  while start < pattern.len() {
+    let len = min(32 - start % 32, pattern.len() - start);
+    let value = ((ip.to_bits() << start) >> (128 - len)) as u32;
     buf.push(make_match(
       stmt::Operator::EQ,
-      make_payload_raw(
-        expr::PayloadBase::NH,
-        addr_offset + u32::from(offset),
-        u32::from(pattern.len() - offset),
-      ),
-      Number(num.try_into().unwrap()),
+      make_payload_raw(expr::PayloadBase::NH, addr_offset + u32::from(start), len.into()),
+      Number(value),
     ));
+    start += len;
   }
 
   Some(buf)
@@ -734,6 +699,27 @@ fn is_sorted_ranges_always_true<'a>(ranges: impl IntoIterator<Item = &'a RangeIn
 mod tests {
   use super::*;
   use test_case::test_case;
+
+  #[test_case(false, "::1:1234:5678:0:0/96", 60, &[(252, 4, 1), (256, 32, 0x12345678)])]
+  #[test_case(true, "ab:cdef:1234:5600::/56", 8, &[(72, 24, 0xabcdef), (96, 24, 0x123456)])]
+  #[test_case(false, "::abc:def0:1234:5678:a000:0/99", 36, &[(228, 28, 0xabcdef0), (256, 32, 0x12345678), (288, 3, 5)])]
+  #[test_case(true, "::ffff:ffff/128", 96, &[(160, 32, u32::MAX)])]
+  #[test_case(false, "::1/128", 127, &[(319, 1, 1)])]
+  fn ipv6_pattern(src: bool, prefix: &str, offset: u8, chunks: &[(u32, u32, u32)]) -> anyhow::Result<()> {
+    let stmts = pattern_stmt(src, prefix.parse()?, offset).unwrap();
+    let expected: Vec<_> = chunks
+      .iter()
+      .map(|&(start, len, value)| {
+        make_match(
+          stmt::Operator::EQ,
+          make_payload_raw(expr::PayloadBase::NH, start, len),
+          Number(value),
+        )
+      })
+      .collect();
+    assert_eq!(stmts.as_slice(), expected);
+    Ok(())
+  }
 
   #[test_case(&[0x03, 114, 0x54, 2, 2, 0x81, 1], &[1..=1, 114..=513])]
   #[test_case(&[0x06, 114, 0x56, 2, 2, 0xd6, 7, 127], &[0..=113, 115..=513, 515..=1918, 1920..=u64::MAX])]
