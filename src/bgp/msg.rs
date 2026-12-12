@@ -590,9 +590,8 @@ impl UpdateMessage<'static> {
             if len.is_multiple_of(4) {
               let mut opt_buf = vec![0; len.into()];
               pattrs_reader.read_exact(&mut opt_buf).await?;
-              result.route_info.comm = opt_buf
-                .chunks_exact(4)
-                .map(|x| Community::from_bytes(x.try_into().unwrap()))
+              result.route_info.comm = (opt_buf.as_chunks::<4>().0.iter())
+                .map(|x| Community::from_bytes(x[..].try_into().unwrap()))
                 .collect();
             } else {
               let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
@@ -604,9 +603,8 @@ impl UpdateMessage<'static> {
             if len.is_multiple_of(8) {
               let mut opt_buf = vec![0; len.into()];
               pattrs_reader.read_exact(&mut opt_buf).await?;
-              result.route_info.ext_comm = opt_buf
-                .chunks_exact(8)
-                .map(|x| ExtCommunity::from_bytes(x.try_into().unwrap()))
+              result.route_info.ext_comm = (opt_buf.as_chunks::<8>().0.iter())
+                .map(|x| ExtCommunity::from_bytes(x[..].try_into().unwrap()))
                 .collect();
             } else {
               let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
@@ -618,9 +616,8 @@ impl UpdateMessage<'static> {
             if len.is_multiple_of(20) {
               let mut opt_buf = vec![0; len.into()];
               pattrs_reader.read_exact(&mut opt_buf).await?;
-              if let Some(comm) = opt_buf
-                .chunks_exact(20)
-                .map(|x| Ipv6ExtCommunity::from_bytes(x.try_into().unwrap()))
+              if let Some(comm) = (opt_buf.as_chunks::<20>().0.iter())
+                .map(|x| Ipv6ExtCommunity::from_bytes(x[..].try_into().unwrap()))
                 .collect()
               {
                 result.route_info.ipv6_ext_comm = comm;
@@ -638,9 +635,8 @@ impl UpdateMessage<'static> {
             if len.is_multiple_of(12) {
               let mut opt_buf = vec![0; len.into()];
               pattrs_reader.read_exact(&mut opt_buf).await?;
-              result.route_info.large_comm = opt_buf
-                .chunks_exact(12)
-                .map(|x| LargeCommunity::from_bytes(x.try_into().unwrap()))
+              result.route_info.large_comm = (opt_buf.as_chunks::<12>().0.iter())
+                .map(|x| LargeCommunity::from_bytes(x[..].try_into().unwrap()))
                 .collect();
             } else {
               let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
