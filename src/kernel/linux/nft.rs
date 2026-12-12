@@ -6,9 +6,9 @@ use crate::util::{Intersect, TruthTable, grace};
 use nftables::batch::Batch;
 use nftables::expr::Expression::{Number, String as Str};
 use nftables::helper::{
-  DEFAULT_NFT, apply_and_return_ruleset_async, apply_ruleset_async, get_current_ruleset_raw_async,
+  DEFAULT_NFT, NftablesError, apply_ruleset_async, apply_ruleset_raw_async, get_current_ruleset_raw_async,
 };
-use nftables::schema::Nftables as NftablesReq;
+use nftables::schema::{NfCmd, NfListObject};
 use nftables::{expr, schema, stmt, types};
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec, smallvec_inline};
@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Nftables {
@@ -53,29 +54,83 @@ impl Nftables {
     Ok(Self { table, chain })
   }
 
-  pub fn make_new_rule(&self, stmts: Cow<'static, [stmt::Statement]>) -> schema::NfListObject<'static> {
-    schema::NfListObject::Rule(schema::Rule {
+  fn chain_object(&self) -> NfListObject<'static> {
+    NfListObject::Chain(schema::Chain {
       family: types::NfFamily::INet,
       table: self.table.clone(),
-      chain: self.chain.clone(),
-      expr: stmts,
+      name: self.chain.clone(),
       ..Default::default()
     })
   }
 
-  pub fn make_new_rule_with_index(
-    &self,
-    stmts: Cow<'static, [stmt::Statement]>,
-    index: u32,
-  ) -> schema::NfListObject<'static> {
-    schema::NfListObject::Rule(schema::Rule {
+  pub(super) fn action_chain(&self, batch: &mut Batch<'static>) -> Self {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    let chain = format!("flow_{}_{}", std::process::id(), id);
+    let actions = Self { table: self.table.clone(), chain: chain.into() };
+    batch.add_cmd(NfCmd::Create(actions.chain_object()));
+    actions
+  }
+
+  pub(super) fn jump(&self) -> StatementBlock<'static> {
+    smallvec_inline![stmt::Statement::Jump(stmt::JumpTarget { target: self.chain.clone() })]
+  }
+
+  pub(super) fn rule(&self, expr: Vec<stmt::Statement<'static>>, handle: Option<u32>) -> NfListObject<'static> {
+    NfListObject::Rule(schema::Rule {
       family: types::NfFamily::INet,
       table: self.table.clone(),
       chain: self.chain.clone(),
-      expr: stmts,
-      handle: Some(index), // `index` seems not working, and `handle` works fine
+      expr: expr.into(),
+      handle,
       ..Default::default()
     })
+  }
+
+  // A batch may also create rules in an auxiliary chain. Only the caller's
+  // own rule handles can be used to order and withdraw its flowspecs.
+  pub(super) async fn install(&self, batch: Batch<'static>) -> Result<BTreeSet<u32>> {
+    // nft may echo a chain handle alongside the chain object, which the
+    // crate's command deserializer rejects. Read just the echoed rule IDs.
+    let payload = serde_json::to_string(&batch.to_nftables()).map_err(NftablesError::NftInvalidJson)?;
+    let output = apply_ruleset_raw_async(&payload, DEFAULT_NFT, ["--echo"]).await?;
+    let result: serde_json::Value = serde_json::from_str(&output).map_err(NftablesError::NftInvalidJson)?;
+    let objects = result["nftables"].as_array().ok_or(Error::MissingRuleHandle)?;
+    Ok(
+      objects
+        .iter()
+        .filter_map(|object| {
+          let rule = &object.get("add").or_else(|| object.get("insert"))?["rule"];
+          (rule["chain"] == self.chain.as_ref()).then_some(())?;
+          rule["handle"].as_u64()?.try_into().ok()
+        })
+        .collect(),
+    )
+  }
+
+  pub(super) async fn enable_redirect(&self, table_id: u32, sample: bool) -> Result<u32> {
+    let mut batch = Batch::new();
+    batch.add_cmd(NfCmd::Insert(self.rule(redirect_stmts(table_id, sample), None)));
+    self.install(batch).await?.pop_first().ok_or(Error::MissingRuleHandle)
+  }
+
+  fn delete_rules(&self, batch: &mut Batch<'static>, handles: impl IntoIterator<Item = u32>, actions: Option<&Self>) {
+    for handle in handles {
+      batch.delete(self.rule(Vec::new(), Some(handle)));
+    }
+    if let Some(chain) = actions {
+      batch.delete(chain.chain_object());
+    }
+  }
+
+  pub(super) async fn remove_rules(
+    &self,
+    handles: impl IntoIterator<Item = u32>,
+    actions: Option<&Self>,
+  ) -> Result<()> {
+    let mut batch = Batch::new();
+    self.delete_rules(&mut batch, handles, actions);
+    Ok(apply_ruleset_async(&batch.to_nftables()).await?)
   }
 
   #[expect(unused)]
@@ -84,43 +139,25 @@ impl Nftables {
     Ok(get_current_ruleset_raw_async(DEFAULT_NFT, args).await?)
   }
 
-  pub async fn apply_ruleset(&self, n: &NftablesReq<'_>) -> Result<()> {
-    Ok(apply_ruleset_async(n).await?)
-  }
-
-  pub async fn apply_and_return_ruleset(&self, n: &NftablesReq<'_>) -> Result<NftablesReq<'static>> {
-    Ok(apply_and_return_ruleset_async(n).await?)
-  }
-
-  fn make_rule_handle(&self, handle: u32) -> schema::NfListObject<'_> {
-    schema::NfListObject::Rule(schema::Rule {
-      family: types::NfFamily::INet,
-      table: self.table.clone(),
-      chain: self.chain.clone(),
-      handle: Some(handle),
-      ..Default::default()
-    })
-  }
-
-  pub async fn remove_rules(&self, handle: impl IntoIterator<Item = u32>) {
-    let rm = NftablesReq {
-      objects: handle
-        .into_iter()
-        .map(|x| schema::NfObject::CmdObject(schema::NfCmd::Delete(self.make_rule_handle(x))))
-        .collect(),
-    };
-    grace(self.apply_ruleset(&rm).await, "failed to remove nftables rules");
-  }
-
-  pub async fn terminate(self) {
+  pub async fn terminate(self, actions: impl ExactSizeIterator<Item = (BTreeSet<u32>, Self)>) {
+    // An external jump may keep the main chain busy. Its deletion must
+    // not roll back the removal of our redirects.
+    if actions.len() != 0 {
+      let mut batch = Batch::new();
+      for (handles, chain) in actions {
+        self.delete_rules(&mut batch, handles, Some(&chain));
+      }
+      grace(
+        apply_ruleset_async(&batch.to_nftables()).await,
+        "failed to delete action chains",
+      );
+    }
     let mut batch = Batch::new();
-    batch.delete(schema::NfListObject::Chain(schema::Chain {
-      family: types::NfFamily::INet,
-      table: self.table.clone(),
-      name: self.chain.clone(),
-      ..Default::default()
-    }));
-    _ = apply_ruleset_async(&batch.to_nftables()).await;
+    batch.delete(self.chain_object());
+    grace(
+      apply_ruleset_async(&batch.to_nftables()).await,
+      "failed to delete main chain",
+    );
   }
 }
 
@@ -299,12 +336,26 @@ impl Component {
   }
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct RedirectTarget {
+  pub ip: IpAddr,
+  pub sample: bool,
+}
+
+// draft-ietf-idr-flowspec-redirect-ip-16 §2.2.2: a redirect always
+// terminates, bypassing all fallback actions including rate and marking.
+fn redirect_stmts(table_id: u32, sample: bool) -> Vec<stmt::Statement<'static>> {
+  let mut block = Vec::new();
+  if sample {
+    block.push(stmt::Statement::Log(Some(stmt::Log::new(None))));
+  }
+  block.push(mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)));
+  block.push(ACCEPT);
+  block
+}
+
 impl RouteInfo<'_> {
-  pub(super) fn to_nft_stmts(
-    &self,
-    afi: Afi,
-    redirect_table: impl FnOnce() -> u32,
-  ) -> Option<(StatementBranch<'static>, Option<(IpAddr, u32)>)> {
+  pub(super) fn to_nft_stmts(&self, afi: Afi) -> (StatementBranch<'static>, Option<RedirectTarget>) {
     use TrafficFilterAction::*;
 
     let mut redirect = None;
@@ -333,29 +384,26 @@ impl RouteInfo<'_> {
     let mut block = StatementBlock::new();
     let log = sample.then(|| stmt::Statement::Log(Some(stmt::Log::new(None))));
 
-    // draft-ietf-idr-flowspec-redirect-ip-16 Section 2.2.2: redirect always
-    // terminates. A copy leaves the original subject to the remaining actions
-    // and the T bit.
-    if let Some((ip, copy)) = redirect {
-      if !copy {
-        let table_id = redirect_table();
-        block.extend(log);
-        block.push(mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)));
-        block.push(ACCEPT);
-        return Some((smallvec_inline![block], Some((ip, table_id))));
+    // Keep the original actions installed even when a redirect is active.
+    // A copy remains inline and leaves the original subject to those actions.
+    let target = match redirect {
+      Some((ip, false)) => Some(RedirectTarget { ip, sample }),
+      Some((ip, true)) => {
+        block.push(stmt::Statement::Dup(stmt::Dup {
+          addr: Str(ip.to_string().into()),
+          dev: None,
+        }));
+        None
       }
-      block.push(stmt::Statement::Dup(stmt::Dup {
-        addr: Str(ip.to_string().into()),
-        dev: None,
-      }));
-    }
+      None => None,
+    };
 
     for (rate, unit) in [(byte_rate, "bytes"), (packet_rate, "packets")] {
       let Some(rate) = rate else { continue };
       if rate <= 0. || rate.is_nan() {
         block.push(DROP);
         rules.push(block);
-        return Some((rules, None));
+        return (rules, target);
       }
       // Only excess traffic hits this drop. Under-limit packets continue in the
       // next rule.
@@ -375,7 +423,7 @@ impl RouteInfo<'_> {
     if !block.is_empty() {
       rules.push(block);
     }
-    (!rules.is_empty()).then_some((rules, None))
+    (rules, target)
   }
 }
 
@@ -689,7 +737,7 @@ mod tests {
   use TrafficFilterAction::*;
   use test_case::test_case;
 
-  fn action_rules(actions: &[TrafficFilterAction]) -> (StatementBranch<'static>, Option<(IpAddr, u32)>) {
+  fn action_rules(actions: &[TrafficFilterAction]) -> (StatementBranch<'static>, Option<RedirectTarget>) {
     let mut info = RouteInfo::default();
     for action in actions {
       match action.into_ext_comm() {
@@ -697,7 +745,7 @@ mod tests {
         either::Either::Right(comm) => info.ipv6_ext_comm.insert(comm),
       };
     }
-    info.to_nft_stmts(Afi::Ipv4, || 234).unwrap()
+    info.to_nft_stmts(Afi::Ipv4)
   }
 
   #[test_case(true, 0.)]
@@ -711,9 +759,18 @@ mod tests {
       TrafficRatePackets { desc: 0, rate },
       TrafficMarking { dscp: 15 },
     ]);
-    assert_eq!(route, Some((ip, 234)));
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].as_slice(), [
+    assert_eq!(route, Some(RedirectTarget { ip, sample: true }));
+    if rate == 0. {
+      assert_eq!(rules[0].as_slice(), [DROP]);
+    } else {
+      assert_eq!(rules[0].as_slice(), [make_limit(true, rate, "bytes", "second"), DROP]);
+      assert_eq!(rules[1].as_slice(), [make_limit(true, rate, "packets", "second"), DROP]);
+      assert_eq!(
+        rules[2].last(),
+        Some(&mangle_stmt(make_payload_field("ip", "dscp"), Number(15)))
+      );
+    }
+    assert_eq!(redirect_stmts(234, true), [
       stmt::Statement::Log(Some(stmt::Log::new(None))),
       mangle_stmt(make_meta(expr::MetaKey::Mark), Number(234)),
       ACCEPT,

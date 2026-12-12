@@ -5,7 +5,7 @@ use crate::util::grace;
 use clap::Args;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
-use libc::{EHOSTUNREACH, ENETUNREACH};
+use libc::{EACCES, EHOSTUNREACH, EINVAL, ENETUNREACH};
 use log::{debug, trace};
 use rtnetlink::Error::NetlinkError;
 use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
@@ -21,11 +21,6 @@ use std::time::Duration;
 use tokio::select;
 use tokio::time::{Interval, interval};
 
-// We allow redirecting to any address by resolving its next hop using `ip route
-// get`. This aligns with the RFC draft v4.
-//
-// Not handling ECMP for now.
-
 #[derive(Debug)]
 pub struct RtNetlink<K: Kernel> {
   args: RtNetlinkArgs,
@@ -34,13 +29,19 @@ pub struct RtNetlink<K: Kernel> {
   routes: BTreeMap<K::Handle, RouteEntry>,
   rules: BTreeMap<u32, BTreeSet<IpPrefix>>,
   timer: Interval,
+  #[cfg(test)]
+  pub(crate) invalid_oif_once: bool,
 }
 
 impl<K: Kernel> RtNetlink<K> {
   pub fn new(args: RtNetlinkArgs) -> io::Result<Self> {
     use MulticastGroup::*;
-    let (conn, handle, msgs) = rtnetlink::new_multicast_connection(&[Ipv4Route, Ipv6Route, Ipv4Rule, Ipv6Rule])?;
+    // Multicast notifications can carry the same sequence number as an
+    // outstanding lookup. Keep them off the request socket.
+    let (monitor, _, msgs) = rtnetlink::new_multicast_connection(&[Ipv4Route, Ipv6Route, Ipv4Rule, Ipv6Rule])?;
+    let (conn, handle, _) = rtnetlink::new_connection()?;
     let scan_time = args.route_scan_time;
+    tokio::spawn(monitor);
     tokio::spawn(conn);
     trace!("rtnetlink: spawned");
     Ok(Self {
@@ -50,13 +51,14 @@ impl<K: Kernel> RtNetlink<K> {
       routes: BTreeMap::new(),
       rules: BTreeMap::new(),
       timer: interval(Duration::from_secs(scan_time)),
+      #[cfg(test)]
+      invalid_oif_once: false,
     })
   }
 
-  pub async fn add(&mut self, id: K::Handle, spec: &Flowspec, next_hop: IpAddr) -> Result<u32> {
+  pub async fn add(&mut self, id: K::Handle, spec: &Flowspec, next_hop: IpAddr) -> Result<(u32, bool)> {
     let prefix = spec.dst_prefix();
     let attrs = self.get_route(prefix.afi(), next_hop).await?;
-
     let table_id = self.next_table_for(prefix);
     let new_table = !self.rules.contains_key(&table_id);
     if new_table {
@@ -74,28 +76,38 @@ impl<K: Kernel> RtNetlink<K> {
       }
     }
 
+    if let Err(error) = self.install(prefix, table_id, attrs.as_deref()).await {
+      if new_table {
+        self.del_rule(table_id).await;
+      }
+      return Err(error);
+    }
+
+    // Only installed routes may reserve prefixes in a shared table.
+    let reachable = attrs.is_some();
+    self.rules.entry(table_id).or_default().insert(prefix);
+    self.routes.insert(id, RouteEntry { prefix, next_hop, table_id, attrs });
+    Ok((table_id, reachable))
+  }
+
+  async fn install(&mut self, prefix: IpPrefix, table_id: u32, attrs: Option<&[RouteAttribute]>) -> Result<()> {
     let mut msg = RouteMessageBuilder::<IpAddr>::new()
       .destination_prefix(prefix.prefix(), prefix.len())
       .expect("destination prefix should be valid")
       .table_id(table_id)
       .build();
-    if let Some(attrs) = &attrs {
-      msg.attributes.extend(attrs.iter().cloned());
+    if let Some(attrs) = attrs {
+      msg.attributes.extend_from_slice(attrs);
     } else {
       msg.header.kind = RouteType::Throw;
-    };
-    if let Err(error) = self.handle.route().add(msg).replace().execute().await {
-      if new_table {
-        self.del_rule(table_id).await;
-      }
-      return Err(error.into());
     }
-
-    // Only installed routes may reserve prefixes in a shared table.
-    self.rules.entry(table_id).or_default().insert(prefix);
-    self.routes.insert(id, RouteEntry { prefix, next_hop, table_id, attrs });
-
-    Ok(table_id)
+    #[cfg(test)]
+    if std::mem::take(&mut self.invalid_oif_once) {
+      msg.attributes.retain(|attr| !matches!(attr, RouteAttribute::Oif(_)));
+      msg.attributes.push(RouteAttribute::Oif(u32::MAX));
+    }
+    self.handle.route().add(msg).replace().execute().await?;
+    Ok(())
   }
 
   pub fn next_table(&self) -> u32 {
@@ -170,7 +182,6 @@ impl<K: Kernel> RtNetlink<K> {
   pub async fn next_event(&mut self) -> KernelEvent {
     use NetlinkPayload::*;
     use RouteNetlinkMessage::*;
-    use RouteType::*;
 
     fn af_to_wildcard(f: AddressFamily) -> IpPrefix {
       if f == AddressFamily::Inet {
@@ -204,9 +215,7 @@ impl<K: Kernel> RtNetlink<K> {
         Some((msg, _)) = self.msgs.next() => {
           let InnerMessage(msg) = msg.payload else { continue };
           let prefix = match msg {
-            NewRoute(msg) | DelRoute(msg) if !matches!(msg.header.kind, Local | Broadcast | Anycast | Multicast) => {
-              route_msg_dst_prefix(msg)
-            }
+            NewRoute(msg) | DelRoute(msg) => route_msg_dst_prefix(msg),
             NewRule(msg) | DelRule(msg) => af_to_wildcard(msg.header.family),
             _ => continue,
           };
@@ -217,50 +226,57 @@ impl<K: Kernel> RtNetlink<K> {
     }
   }
 
-  pub async fn process(&mut self, event: KernelEvent) -> Result<()> {
-    let iter = self.routes.values_mut().filter(|entry| match event {
-      KernelEvent::RouteChanged(prefix) => prefix.contains(entry.next_hop),
-      KernelEvent::Rescan => true,
-    });
-    Self::process_iter(&self.handle, iter).await
+  pub fn affected(&self, event: KernelEvent) -> Vec<K::Handle>
+  where
+    K::Handle: Clone,
+  {
+    self
+      .routes
+      .iter()
+      .filter(|(_, entry)| match event {
+        KernelEvent::RouteChanged(prefix) => prefix.contains(entry.next_hop),
+        KernelEvent::Rescan => true,
+      })
+      .map(|(id, _)| id.clone())
+      .collect()
   }
 
-  async fn process_iter(handle: &Handle, iter: impl Iterator<Item = &mut RouteEntry>) -> Result<()> {
-    // TODO: remove route if next hop becomes unreachable
-    for RouteEntry { prefix, next_hop, table_id, attrs } in iter {
-      let new_attrs = Self::get_route_from_handle(handle, prefix.afi(), *next_hop).await?;
-      if *attrs != new_attrs {
-        debug!("route attrs: {attrs:?} -> {new_attrs:?}");
-        *attrs = new_attrs.clone();
-        let mut msg = RouteMessageBuilder::<IpAddr>::new()
-          .destination_prefix(prefix.prefix(), prefix.len())
-          .expect("destination prefix should be valid")
-          .table_id(*table_id)
-          .build();
-        if let Some(attrs) = &attrs {
-          msg.attributes.extend(attrs.iter().cloned());
-        } else {
-          msg.header.kind = RouteType::Throw;
-        };
-        handle.route().add(msg).replace().execute().await?;
-      }
+  pub async fn resolve(&self, id: &K::Handle) -> Result<Option<Vec<RouteAttribute>>> {
+    let entry = &self.routes[id];
+    self.get_route(entry.prefix.afi(), entry.next_hop).await
+  }
+
+  pub async fn update(&mut self, id: &K::Handle, attrs: Option<Vec<RouteAttribute>>) -> Result<u32> {
+    let entry = &self.routes[id];
+    let table = entry.table_id;
+    if entry.attrs != attrs {
+      debug!("route attrs: {:?} -> {attrs:?}", entry.attrs);
+      self.install(entry.prefix, table, attrs.as_deref()).await?;
+      self.routes.get_mut(id).unwrap().attrs = attrs;
     }
-    Ok(())
+    Ok(table)
   }
 
-  async fn get_route(&self, afi: Afi, ip: IpAddr) -> Result<Option<Vec<RouteAttribute>>> {
-    Self::get_route_from_handle(&self.handle, afi, ip).await
-  }
-
-  async fn get_route_from_handle(handle: &Handle, prefix_afi: Afi, ip: IpAddr) -> Result<Option<Vec<RouteAttribute>>> {
+  // Resolve a single next hop with the equivalent of `ip route get`.
+  async fn get_route(&self, prefix_afi: Afi, ip: IpAddr) -> Result<Option<Vec<RouteAttribute>>> {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+    {
+      return Ok(None);
+    }
     let msg = RouteMessageBuilder::<IpAddr>::new()
       .destination_prefix(ip, if ip.is_ipv4() { 32 } else { 128 })
       .expect("destination prefix should be valid")
       .build();
-    let rt = match handle.route().get(msg).execute().next().await.unwrap() {
-      Ok(rt) => rt,
-      Err(NetlinkError(e)) if [ENETUNREACH, EHOSTUNREACH].contains(&-e.raw_code()) => return Ok(None),
-      Err(error) => return Err(error.into()),
+    let rt = match self.handle.route().get(msg).execute().next().await {
+      None => return Ok(None),
+      Some(Ok(rt)) if rt.header.kind == RouteType::Unicast => rt,
+      Some(Ok(_)) => return Ok(None),
+      // Only during a destination lookup, blackhole and prohibit routes
+      // return EINVAL and EACCES respectively. Installation errors propagate.
+      Some(Err(NetlinkError(e))) if matches!(-e.raw_code(), ENETUNREACH | EHOSTUNREACH | EINVAL | EACCES) => {
+        return Ok(None);
+      }
+      Some(Err(error)) => return Err(error.into()),
     };
 
     let mut has_gateway = false;

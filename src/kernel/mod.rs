@@ -156,6 +156,13 @@ pub enum Error {
   #[error(transparent)]
   RtNetlink(#[from] rtnetlink::Error),
 
+  #[cfg(rtnetlink_supported)]
+  #[error(transparent)]
+  RtNetlinkSocket(#[from] std::io::Error),
+
+  #[error("nft did not return the installed rule handle")]
+  MissingRuleHandle,
+
   #[error("flowspec matches nothing")]
   MatchNothing,
 }

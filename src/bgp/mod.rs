@@ -148,7 +148,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
       Ok(event) => self.handle_event_inner(event).await,
       Err(error) => Err(error),
     };
-    if result.is_err() {
+    // A failed kernel refresh can be retried on the next notification or
+    // scan. Keep the session and its route state intact for that retry.
+    if result.is_err() && !matches!(result, Err(Error::Kernel(_))) {
       self.state = Active;
       self.reader.clear();
       self.routes.withdraw_all().await;
