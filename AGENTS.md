@@ -20,7 +20,9 @@ Flow receives BGP FlowSpec routes and translates them into Linux firewall rules 
 
 Follow `rustfmt.toml` with two-space indentation and a 120-column limit. Use `snake_case` for modules and functions, `UpperCamelCase` for types, and `SCREAMING_SNAKE_CASE` for constants. Match CI by running `cargo +nightly fmt -- --check` and `RUSTFLAGS="-Dwarnings" cargo +nightly clippy`.
 
-Inside comments and documentations, avoid Unicode section sign (§) and em dashes (—). When mentioning an RFC/draft section, simply use 'Section'.
+Inside comments and documentations, avoid Unicode section sign (§) and em dashes (—). When mentioning an RFC/draft section, simply use "Section".
+
+Use "flowspec" (like a normal English noun) instead of "Flowspec", "FlowSpec", "Flow-Spec", etc. *unless it's a verbatim reference*, like the draft name "BGP Flow-Spec Redirect-to-IP Action".s
 
 ## Testing
 
