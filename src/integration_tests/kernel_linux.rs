@@ -588,6 +588,144 @@ async fn test_copy_packets() -> anyhow::Result<()> {
   Ok(())
 }
 
+fn copy_rule(ip: IpAddr) -> Vec<Statement<'static>> {
+  vec![Statement::Dup(nftables::stmt::Dup {
+    addr: expr::Expression::String(ip.to_string().into()),
+    dev: None,
+  })]
+}
+
+#[apply(test_local!)]
+async fn test_copy_target_failover() -> anyhow::Result<()> {
+  use TrafficFilterAction::*;
+  let table_id = 0xffff00f0;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
+  let dst = "172.30.0.0/16";
+  let spec = Flowspec::new_v4().with(Component::DstPrefix(dst.parse()?, 0))?;
+  let redirect = "198.18.15.2".parse()?;
+  let backup = "198.18.16.2".parse()?;
+  let preferred = "198.18.17.2".parse()?;
+  let info = with_actions([
+    RedirectToIp { ip: preferred, copy: true },
+    RedirectToIp { ip: backup, copy: true },
+    RedirectToIp { ip: "224.0.0.1".parse()?, copy: true },
+    RedirectToIp { ip: redirect, copy: false },
+    TrafficRateBytes { desc: 0, rate: 1000. },
+  ]);
+  let link = create_dummy_link(&handle, "198.18.15.1/24".parse()?).await?;
+  let id = kernel.apply(&spec, None, &info).await?;
+  let initial = table_rules(Ipv4, &name).await?;
+  let chain = action_chain(&initial[&name][0].expr);
+  let check = async |head: Vec<Statement<'static>>| -> anyhow::Result<()> {
+    let current = table_rules(Ipv4, &name).await?;
+    assert_eq!(current[&name], initial[&name]);
+    assert_eq!(*current[chain][0].expr, head);
+    assert_eq!(current[chain][1..], initial[chain][1..]);
+    Ok(())
+  };
+  check(redirect_rule(table_id)).await?;
+
+  // A copy becoming reachable displaces a working redirect.
+  let low = create_dummy_link(&handle, "198.18.16.1/24".parse()?).await?;
+  process_until(&mut kernel, KernelEvent::RouteChanged("198.18.16.0/24".parse()?)).await?;
+  check(copy_rule(backup)).await?;
+  assert!(get_ip_route(&handle, IpVersion::V4, table_id).await?.is_empty());
+  for family in [IpVersion::V4, IpVersion::V6] {
+    let rule = make_ip_rule_mark(family.clone(), 100, table_id, table_id);
+    assert!(!get_ip_rule(&handle, family).await?.contains(&rule));
+  }
+
+  // Policy changes matter even while no redirect table is allocated.
+  let high = RouteMessageBuilder::<Ipv4Addr>::new()
+    .destination_prefix("198.18.17.2".parse()?, 32)
+    .scope(RouteScope::Link)
+    .output_interface(low)
+    .build();
+  handle.route().add(high.clone()).execute().await?;
+  kernel.process(KernelEvent::RuleChanged(IpPrefix::V4_ALL)).await?;
+  check(copy_rule(preferred)).await?;
+  let active = table_rules(Ipv4, &name).await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  assert_eq!(table_rules(Ipv4, &name).await?, active);
+  handle.route().del(high).execute().await?;
+  process_until(&mut kernel, KernelEvent::RouteDeleted {
+    table_id: RouteHeader::RT_TABLE_MAIN.into(),
+    prefix: preferred.into(),
+  })
+  .await?;
+  check(copy_rule(backup)).await?;
+  remove_link(&handle, low).await?;
+  process_until(&mut kernel, KernelEvent::Rescan).await?;
+  check(redirect_rule(table_id)).await?;
+  let routes = get_ip_route(&handle, IpVersion::V4, table_id).await?;
+  assert_eq!(routes.len(), 1);
+  assert!(routes[0].attributes.contains(&RouteAttribute::Gateway(redirect.into())));
+
+  remove_link(&handle, link).await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  assert_eq!(table_rules(Ipv4, &name).await?[chain], initial[chain][1..]);
+  let low = create_dummy_link(&handle, "198.18.16.1/24".parse()?).await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  check(copy_rule(backup)).await?;
+  kernel.remove(&id).await;
+  assert!(get_ip_route(&handle, IpVersion::V4, table_id).await?.is_empty());
+  assert_eq!(table_rules(Ipv4, &name).await?.len(), 1);
+  kernel.terminate().await;
+  remove_link(&handle, low).await?;
+  Ok(())
+}
+
+async fn rename_chain(name: &str, from: &str, to: &str) -> anyhow::Result<()> {
+  let status = tokio::process::Command::new("nft")
+    .args(["rename", "chain", "ip6", name, from, to])
+    .status()
+    .await?;
+  anyhow::ensure!(status.success());
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_copy_activation_failure_keeps_fallback() -> anyhow::Result<()> {
+  use TrafficFilterAction::*;
+  let table_id = 0xffff0100;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
+  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:10::/48".parse()?, 0))?;
+  let target = "fd20::2".parse()?;
+  let info = with_actions([
+    RedirectToIp { ip: target, copy: true },
+    RedirectToIp { ip: "fd20::3".parse()?, copy: false },
+    TrafficRatePackets { desc: 0, rate: 0. },
+  ]);
+  let id = kernel.apply(&spec, None, &info).await?;
+  let initial = table_rules(Ipv6, &name).await?;
+  let chain = action_chain(&initial[&name][0].expr);
+  assert_eq!(*initial[chain][0].expr, [DROP]);
+
+  // Both targets now resolve, but nft cannot install the copy.
+  let link = create_dummy_link(&handle, "fd20::1/64".parse()?).await?;
+  rename_chain(&name, chain, "hidden").await?;
+  assert!(matches!(
+    kernel.process(KernelEvent::Rescan).await,
+    Err(KernelError::Nftables(_))
+  ));
+  rename_chain(&name, "hidden", chain).await?;
+  assert_eq!(table_rules(Ipv6, &name).await?, initial);
+  assert!(
+    get_ip_route(&handle, IpVersion::V6, table_id)
+      .await?
+      .iter()
+      .all(|r| r.header.kind == RouteType::Throw)
+  );
+  kernel.process(KernelEvent::Rescan).await?;
+  let active = table_rules(Ipv6, &name).await?;
+  assert_eq!(*active[chain][0].expr, copy_rule(target));
+  assert_eq!(active[chain][1..], initial[chain]);
+  kernel.remove(&id).await;
+  kernel.terminate().await;
+  remove_link(&handle, link).await?;
+  Ok(())
+}
+
 #[apply(test_local!)]
 async fn test_port_fallback_runs_once() -> anyhow::Result<()> {
   use TrafficFilterAction::*;
@@ -724,20 +862,12 @@ async fn test_redirect_activation_retry() -> anyhow::Result<()> {
 
   // Hide the action chain so marking fails after the forwarding route succeeds.
   let link = create_dummy_link(&handle, "fd14::1/64".parse()?).await?;
-  let rename = async |from: &str, to: &str| -> anyhow::Result<()> {
-    let status = tokio::process::Command::new("nft")
-      .args(["rename", "chain", "ip6", &name, from, to])
-      .status()
-      .await?;
-    anyhow::ensure!(status.success());
-    Ok(())
-  };
-  rename(chain, "hidden").await?;
+  rename_chain(&name, chain, "hidden").await?;
   assert!(matches!(
     kernel.process(KernelEvent::Rescan).await,
     Err(KernelError::Nftables(_))
   ));
-  rename("hidden", chain).await?;
+  rename_chain(&name, "hidden", chain).await?;
   assert_eq!(table_rules(Ipv6, &name).await?, initial);
   let installed = get_ip_route(&handle, IpVersion::V6, table_id).await?;
   assert_eq!(installed[0].header.kind, RouteType::Unicast);
@@ -953,9 +1083,11 @@ async fn test_redirect_target_mixed_families() -> anyhow::Result<()> {
   let spec = Flowspec::new_v4().with(Component::DstPrefix(dst.parse()?, 0))?;
   let v4: Ipv4Addr = "198.18.12.2".parse()?;
   let v6: Ipv6Addr = "fd19::2".parse()?;
-  let mut info = redirect_to(v6);
-  let action = TrafficFilterAction::RedirectToIp { ip: v4.into(), copy: false };
-  info.ext_comm.insert(action.into_ext_comm().left().unwrap());
+  let info = with_actions([
+    TrafficFilterAction::RedirectToIp { ip: v4.into(), copy: false },
+    TrafficFilterAction::RedirectToIp { ip: v6.into(), copy: false },
+    TrafficFilterAction::RedirectToIp { ip: v6.into(), copy: true },
+  ]);
   kernel.apply(&spec, None, &info).await?;
   let active = table_rules(Ipv4, &name).await?;
   let routes = get_ip_route(&handle, IpVersion::V4, table_id).await?;
@@ -1033,13 +1165,20 @@ async fn test_invalid_redirect_keeps_drop() -> anyhow::Result<()> {
   let (mut kernel, handle, name) = redirect_kernel(0xffff0040).await?;
   let link = create_dummy_link(&handle, "fd11::1/64".parse()?).await?;
   let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:4::/48".parse()?, 0))?;
-  for target in ["::", "::1", "ff02::1", "fd11::1", "fd12::1"] {
-    let mut info = redirect_to(target.parse()?);
-    let drop = TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 0. };
-    info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
+  for (target, copy) in ["::", "::1", "ff02::1", "fd11::1", "fd12::1"]
+    .into_iter()
+    .cartesian_product([false, true])
+  {
+    let info = with_actions([
+      TrafficFilterAction::RedirectToIp { ip: target.parse()?, copy },
+      TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 0. },
+    ]);
     let id = kernel.apply(&spec, None, &info).await?;
     let rules = get_nft_stmts(Ipv6, &name, &name).await?;
     check_redirect(&name, &rules[0], "2001:db8:4::/48", None, DROP).await?;
+    if copy {
+      assert!(get_ip_route(&handle, IpVersion::V6, 0xffff0040).await?.is_empty());
+    }
     kernel.remove(&id).await;
     assert_eq!(
       table_rules(Ipv6, &name).await?,
@@ -1097,9 +1236,12 @@ async fn test_partial_policy_rule_failure() -> anyhow::Result<()> {
   add.execute().await?;
   let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:3::/48".parse()?, 0))?;
   let link = create_dummy_link(&handle, "fd12:3::1/64".parse()?).await?;
-  let mut info = redirect_to("fd12:3::2".parse()?);
-  let drop = TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. };
-  info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
+  // An unreachable copy candidate still needs to observe rule changes.
+  let info = with_actions([
+    TrafficFilterAction::RedirectToIp { ip: "fd12:3::2".parse()?, copy: false },
+    TrafficFilterAction::RedirectToIp { ip: "fd12:4::2".parse()?, copy: true },
+    TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. },
+  ]);
   let id = kernel.apply(&spec, None, &info).await?;
   let parent = get_nft_stmts(Ipv6, &name, &name).await?;
   check_redirect(&name, &parent[0], "2001:db8:3::/48", None, DROP).await?;

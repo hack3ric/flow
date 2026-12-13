@@ -61,44 +61,59 @@ struct ForwardingState {
 }
 
 impl ForwardingState {
-  fn affected(&mut self, event: KernelEvent) -> bool {
-    if let Some(route) = &mut self.route {
-      return route.affected(event);
-    }
-    match event {
+  async fn refresh(&mut self, rtnl: &mut RtNetlink, event: KernelEvent) -> Result<()> {
+    let route_changed = self.route.as_mut().is_some_and(|route| route.affected(event));
+    let copy_changed = match event {
       KernelEvent::RouteChanged(prefix)
       | KernelEvent::RuleChanged(prefix)
       | KernelEvent::RouteDeleted { prefix, .. } => self.copies.iter().any(|&ip| prefix.contains(ip)),
       KernelEvent::Rescan => true,
+    };
+    if !route_changed && !copy_changed {
+      return Ok(());
     }
-  }
-
-  async fn refresh(&mut self, rtnl: &mut RtNetlink) -> Result<()> {
-    if let Err(error) = self.update(rtnl).await {
+    // Recheck copies on policy notifications, but don't retry a pending
+    // redirect in response to its own policy rule rollback.
+    let retry_redirect = route_changed || !matches!(event, KernelEvent::RuleChanged(_)) || self.active.is_some();
+    if let Err(error) = self.update(rtnl, retry_redirect).await {
       grace(self.disable().await, "failed to disable stale forwarding");
       return Err(error);
     }
     Ok(())
   }
 
-  async fn update(&mut self, rtnl: &mut RtNetlink) -> Result<()> {
-    let Some(route) = &mut self.route else {
-      for &ip in self.copies.iter().rev() {
-        if rtnl.lookup_target(ip).await?.is_some() {
-          return self.enable(Forwarding::Copy(ip)).await;
+  async fn update(&mut self, rtnl: &mut RtNetlink, retry_redirect: bool) -> Result<()> {
+    // draft-16 Section 2.2: exclude unreachable targets before preferring
+    // copies. A local failure to install dup must not redirect the original
+    // packet.
+    for &ip in self.copies.iter().rev() {
+      if rtnl.lookup_target(ip).await?.is_some() {
+        self.enable(Forwarding::Copy(ip)).await?;
+        if let Some(route) = &mut self.route {
+          rtnl.release(route).await;
         }
-      }
-      return self.disable().await;
-    };
-
-    // Only issue a mark while its forwarding route is installed.
-    match rtnl.refresh_forwarding(route, self.active.is_none()).await? {
-      Some(table) => self.enable(Forwarding::Redirect(table)).await,
-      None => {
-        self.disable().await?;
-        rtnl.install_throw(self.route.as_mut().unwrap()).await
+        return Ok(());
       }
     }
+
+    if !retry_redirect {
+      return Ok(());
+    }
+
+    // Only issue a mark while its forwarding route is installed.
+    let marked = self
+      .active
+      .is_some_and(|current| matches!(current.action, Forwarding::Redirect(_)));
+    if let Some(route) = &mut self.route
+      && let Some(table) = rtnl.refresh_forwarding(route, !marked).await?
+    {
+      return self.enable(Forwarding::Redirect(table)).await;
+    }
+    self.disable().await?;
+    if let Some(route) = &mut self.route {
+      rtnl.install_throw(route).await?;
+    }
+    Ok(())
   }
 
   async fn enable(&mut self, action: Forwarding) -> Result<()> {
@@ -226,7 +241,7 @@ impl Kernel for Linux {
       // The fallback is already live. Keep its handle even if forwarding
       // cannot be activated until a route change or the next scan.
       let result = match self.connect_rtnl() {
-        Ok(()) => state.refresh(self.rtnl.as_mut().unwrap()).await,
+        Ok(()) => state.refresh(self.rtnl.as_mut().unwrap(), KernelEvent::Rescan).await,
         Err(error) => Err(error),
       };
       if let Err(error) = result {
@@ -244,8 +259,8 @@ impl Kernel for Linux {
       self.nft(handle.afi).remove_rules(handle.rules.iter().copied(), chain).await,
       "failed to remove nftables rules",
     );
-    if let (Some(rtnl), Some(route)) = (&mut self.rtnl, state.and_then(|s| s.route)) {
-      rtnl.del(route).await;
+    if let (Some(rtnl), Some(mut route)) = (&mut self.rtnl, state.and_then(|s| s.route)) {
+      rtnl.release(&mut route).await;
     }
     if self.forwarding.is_empty() {
       self.rtnl = None;
@@ -274,10 +289,7 @@ impl Kernel for Linux {
     let rtnl = self.rtnl.as_mut().unwrap();
     let mut first_error = None;
     for (id, state) in &mut self.forwarding {
-      if !state.affected(event) {
-        continue;
-      }
-      if let Err(error) = state.refresh(rtnl).await {
+      if let Err(error) = state.refresh(rtnl, event).await {
         if first_error.is_none() {
           first_error = Some(error);
         } else {

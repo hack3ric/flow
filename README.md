@@ -21,11 +21,15 @@ It doesn't:
 - [RFC 8955](https://www.rfc-editor.org/rfc/rfc8955.html): Dissemination of Flow Specification Rules, except:
   - VPNv4 flowspec routes
   - `rt-redirect` traffic action
-  - Validation procedure
+  - Validation procedures
 - [RFC 8956](https://www.rfc-editor.org/rfc/rfc8956.html): Dissemination of Flow Specification Rules for IPv6, except:
   - VPNv6 flowspec routes
   - `rt-redirect-ipv6` traffic action
-- [draft-ietf-idr-flowspec-redirect-ip-03](https://www.ietf.org/archive/id/draft-ietf-idr-flowspec-redirect-ip-03.html): BGP Flow-Spec Redirect-to-IP Action
+- [draft-ietf-idr-flowspec-redirect-ip-16](https://www.ietf.org/archive/id/draft-ietf-idr-flowspec-redirect-ip-16.html): BGP Flow-Spec Redirect-to-IP Action, except:
+  - Load-sharing across multiple targets
+  - Cross-AFI copying
+  - Interaction with VRF redirection
+  - Validation procedures
 
 ## Usage
 

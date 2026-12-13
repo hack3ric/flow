@@ -36,7 +36,7 @@ impl RtNetlink {
     use MulticastGroup::*;
     // Multicast notifications can carry the same sequence number as an
     // outstanding lookup. Keep them off the request socket.
-    let (monitor, _, msgs) = rtnetlink::new_multicast_connection(&[Ipv4Route, Ipv6Route, Ipv4Rule, Ipv6Rule])?;
+    let (monitor, _, msgs) = rtnetlink::new_multicast_connection(&[Link, Ipv4Route, Ipv6Route, Ipv4Rule, Ipv6Rule])?;
     let (conn, handle, _) = rtnetlink::new_connection()?;
     let scan_time = args.route_scan_time;
     tokio::spawn(monitor);
@@ -118,10 +118,14 @@ impl RtNetlink {
       .unwrap_or_else(|| self.next_table())
   }
 
-  pub async fn del(&mut self, route: RouteEntry) {
-    let RouteEntry { prefix, table_id: Some(table_id), .. } = route else {
+  // Keep the candidates so a copy can fall back to redirect again later.
+  pub async fn release(&mut self, route: &mut RouteEntry) {
+    let Some(table_id) = route.table_id.take() else {
       return;
     };
+    route.attrs = None;
+    route.needs_install = true;
+    let prefix = route.prefix;
     self.del_route(table_id, prefix).await;
 
     let prefixes = self.rules.get_mut(&table_id).expect("route contains non-existent table??");
@@ -204,6 +208,8 @@ impl RtNetlink {
         Some((msg, _)) = self.msgs.next() => {
           let InnerMessage(msg) = msg.payload else { continue };
           let event = match msg {
+            // Removing a link can silently remove its connected IPv4 routes.
+            DelLink(_) => KernelEvent::Rescan,
             NewRoute(msg) => KernelEvent::RouteChanged(route_msg_dst_prefix(msg)),
             DelRoute(msg) => {
               let table_id = msg.attributes.iter().find_map(|attr| match attr {
