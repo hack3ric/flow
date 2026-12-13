@@ -485,6 +485,66 @@ async fn test_hooked_prerouting() -> anyhow::Result<()> {
 }
 
 #[apply(test_local!)]
+async fn test_ipv4_fragment_matching() -> anyhow::Result<()> {
+  use nix::errno::Errno;
+  use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn, sendto, socket};
+  use std::os::fd::AsRawFd;
+
+  let (mut kernel, _, name) = redirect_kernel(0xffff0110).await?;
+  let dst = Ipv4Addr::new(127, 0, 0, 77);
+  // Check each fragment before connection tracking can reassemble it.
+  // A drop at the output hook returns EPERM to the sending socket.
+  let status = tokio::process::Command::new("nft")
+    .arg(format!(
+      "add chain ip {name} out {{ type filter hook output priority -450; }}; \
+       add rule ip {name} out ip daddr {dst} jump {name}"
+    ))
+    .status()
+    .await?;
+  assert!(status.success());
+  let sock = socket(AddressFamily::Inet, SockType::Raw, SockFlag::empty(), SockProtocol::Raw)?;
+  let addr = SockaddrIn::from(std::net::SocketAddrV4::new(dst, 0));
+  let mut packet = [0u8; 28]; // IPv4 header and eight bytes of payload
+  packet[0] = 0x45;
+  packet[8] = 64;
+  packet[9] = 253;
+  packet[16..20].copy_from_slice(&dst.octets());
+  let drop = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);
+
+  // Plain, DF, first, middle, last.
+  let headers = [0u16, 0x4000, 0x2000, 0x2001, 0x0002];
+  for (ops, expected) in [
+    (Op::any(Op::DONT_FRAG).into(), [false, true, false, false, false]),
+    (Op::not_any(Op::DONT_FRAG).into(), [true, false, true, true, true]),
+    (Op::any(Op::FIRST_FRAG).into(), [false, false, true, false, false]),
+    (Op::any(Op::IS_FRAG).into(), [false, false, false, true, true]),
+    (Op::any(Op::LAST_FRAG).into(), [false, false, false, false, true]),
+    (Op::any(Op::IS_FRAG).and(Op::not_any(Op::LAST_FRAG)), [
+      false, false, false, true, false,
+    ]),
+  ] {
+    let spec = Flowspec::new_v4().with(Component::Fragment(ops))?;
+    let id = kernel.apply(&spec, None, &drop).await?;
+    for (header, matched) in headers.into_iter().zip(expected) {
+      packet[6..8].copy_from_slice(&header.to_be_bytes());
+      let result = sendto(sock.as_raw_fd(), &packet, &addr, MsgFlags::empty());
+      let expected = if matched { Err(Errno::EPERM) } else { Ok(packet.len()) };
+      assert_eq!(result, expected, "{spec}, flags and offset {header:#06x}");
+    }
+    kernel.remove(&id).await;
+  }
+  assert!(
+    tokio::process::Command::new("nft")
+      .arg(format!("delete chain ip {name} out"))
+      .status()
+      .await?
+      .success()
+  );
+  kernel.terminate().await;
+  Ok(())
+}
+
+#[apply(test_local!)]
 async fn test_rule_handles_are_scoped_to_family() -> anyhow::Result<()> {
   let (mut kernel, _, name) = redirect_kernel(0xffff00d0).await?;
   let v4 = Flowspec::new_v4().with(Component::DstPrefix("192.0.2.0/24".parse()?, 0))?;

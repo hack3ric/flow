@@ -273,25 +273,15 @@ impl Component {
         range_stmt_branch(make_payload_field(ip_ver, "length"), &ops, 0xffff)?
       }
       Dscp(ops) => range_stmt_branch(make_payload_field(ip_ver, "dscp"), ops, 0x3f)?,
+      Fragment(ops) if afi == Afi::Ipv4 => ipv4_fragment_stmts(ops)?,
       Fragment(ops) => {
-        // int frag_op_value = [LF,FF,IsF,DF]
-        // possible: [DF], [IsF], [FF], [LF], [LF,IsF](=[LF])
-        let mask = if afi == Afi::Ipv4 { 0b1111 } else { 0b1110 };
         let tt = ops.to_truth_table();
-        let tt = tt.shrink(mask);
+        let tt = tt.shrink(0b1110);
         let values = tt.possible_values_masked();
         let mut branch = StatementBranch::new();
 
-        let frag_off = if afi == Afi::Ipv4 {
-          make_payload_field("ip", "frag-off")
-        } else {
-          make_exthdr("frag", "frag-off", 0)
-        };
-        let mf = if afi == Afi::Ipv4 {
-          make_payload_raw(expr::PayloadBase::NH, 18, 1)
-        } else {
-          make_exthdr("frag", "more-fragments", 0)
-        };
+        let frag_off = make_exthdr("frag", "frag-off", 0);
+        let mf = make_exthdr("frag", "more-fragments", 0);
 
         // IsF already covers LF (nonzero offset with MF cleared).
         if values.contains(&Op::IS_FRAG) {
@@ -306,20 +296,12 @@ impl Component {
             make_match(stmt::Operator::EQ, mf.clone(), Number(0)),
           ]);
         }
-        // FF: {ip,frag} frag-off == 0 && MF == 1
+        // FF: frag-off == 0 && MF == 1
         if values.contains(&Op::FIRST_FRAG) {
           branch.push(smallvec![
             make_match(stmt::Operator::EQ, frag_off, Number(0)),
             make_match(stmt::Operator::EQ, mf, Number(1)),
           ]);
-        }
-        // DF (IPv4) is independent of the other fields.
-        if values.contains(&Op::DONT_FRAG) {
-          let df = make_payload_raw(expr::PayloadBase::NH, 17, 1);
-          for block in &mut branch {
-            block.push(make_match(stmt::Operator::EQ, df.clone(), Number(0)));
-          }
-          branch.push(smallvec_inline![make_match(stmt::Operator::EQ, df, Number(1))]);
         }
         branch
       }
@@ -327,6 +309,52 @@ impl Component {
     };
     Ok(result)
   }
+}
+
+fn ipv4_fragment_stmts(ops: &Ops<Bitmask>) -> Result<StatementBranch<'static>> {
+  // nftables exposes the flags and 13-bit offset together as ip frag-off.
+  // Ignore the reserved bit and evaluate the flowspec expression once for
+  // each possible combination of DF, MF and zero/nonzero offset (RFC 8955
+  // Section 4.2.2.12). One match keeps all alternatives in the same rule.
+  const DF: u64 = 0x4000;
+  const MF: u64 = 0x2000;
+  const OFFSET: u64 = 0x1fff;
+  const MASK: u64 = DF | MF | OFFSET;
+
+  let mut ranges: Vec<RangeInclusive<u64>> = Vec::new();
+  for (df, flag) in [(0, 0), (DF, Op::DONT_FRAG)] {
+    for (start, end, fragment) in [
+      (0, 0, 0),
+      (1, OFFSET, Op::IS_FRAG | Op::LAST_FRAG),
+      (MF, MF, Op::FIRST_FRAG),
+      (MF + 1, MF | OFFSET, Op::IS_FRAG),
+    ] {
+      if !ops.op(flag | fragment) {
+        continue;
+      }
+      let (start, end) = (df | start, df | end);
+      if let Some(prev) = ranges.last_mut()
+        && *prev.end() + 1 == start
+      {
+        *prev = *prev.start()..=end;
+      } else {
+        ranges.push(start..=end);
+      }
+    }
+  }
+  if ranges.len() == 1 && ranges[0] == (0..=MASK) {
+    return Ok(StatementBranch::new());
+  }
+  let left = expr::Expression::BinaryOperation(Box::new(expr::BinaryOperation::AND(
+    make_payload_field("ip", "frag-off"),
+    Number(MASK as u32),
+  )));
+  let right = ranges_to_expr(ranges, MASK)?;
+  Ok(smallvec_inline![smallvec_inline![make_match(
+    stmt::Operator::EQ,
+    left,
+    right
+  )]])
 }
 
 #[derive(Debug, PartialEq)]
@@ -571,7 +599,12 @@ fn range_expr(ops: &Ops<Numeric>, max: u64) -> Result<Option<expr::Expression<'s
   let ranges = ops.to_ranges();
   if is_sorted_ranges_always_true(&ranges) {
     return Ok(None);
-  } else if ranges.is_empty() {
+  }
+  ranges_to_expr(ranges, max).map(Some)
+}
+
+fn ranges_to_expr(ranges: Vec<RangeInclusive<u64>>, max: u64) -> Result<expr::Expression<'static>> {
+  if ranges.is_empty() {
     return Err(Error::MatchNothing);
   }
   let right = if ranges.len() == 1 {
@@ -605,7 +638,7 @@ fn range_expr(ops: &Ops<Numeric>, max: u64) -> Result<Option<expr::Expression<'s
       .collect();
     expr::Expression::Named(expr::NamedExpression::Set(allowed))
   };
-  Ok(Some(right))
+  Ok(right)
 }
 
 pub(crate) fn range_stmt_branch<'a>(
@@ -781,21 +814,33 @@ mod tests {
   use TrafficFilterAction::*;
   use test_case::test_case;
 
-  #[test]
-  fn fragment_alternatives_are_disjoint() -> anyhow::Result<()> {
-    let flags = Op::DONT_FRAG | Op::IS_FRAG | Op::LAST_FRAG;
-    let component = Component::Fragment(Op::any(flags).into());
-    let rules = component.to_nft_stmts(Afi::Ipv4, Transport::Unknown)?;
-    // Last fragments are covered by the offset check. A packet with DF
-    // set must only take the dedicated DF branch.
-    assert_eq!(rules.len(), 2);
-    let df = make_payload_raw(expr::PayloadBase::NH, 17, 1);
-    let offset = make_payload_field("ip", "frag-off");
-    let fragment = make_match(stmt::Operator::NEQ, offset, Number(0));
-    let no_df = make_match(stmt::Operator::EQ, df.clone(), Number(0));
-    assert_eq!(rules[0].as_slice(), [fragment, no_df]);
-    assert_eq!(rules[1].as_slice(), [make_match(stmt::Operator::EQ, df, Number(1))]);
+  #[test_case(Op::any(Op::DONT_FRAG), &[(0x4000, 0x7fff)]; "DF")]
+  #[test_case(Op::not_any(Op::DONT_FRAG), &[(0, 0x3fff)]; "no DF")]
+  #[test_case(Op::any(Op::FIRST_FRAG), &[(0x2000, 0x2000), (0x6000, 0x6000)]; "first")]
+  #[test_case(Op::all(Op::IS_FRAG | Op::LAST_FRAG), &[(1, 0x1fff), (0x4001, 0x5fff)]; "last")]
+  #[test_case(Op::any(Op::DONT_FRAG | Op::IS_FRAG | Op::LAST_FRAG), &[(1, 0x1fff), (0x2001, 0x7fff)]; "overlap")]
+  fn test_ipv4_fragment_ranges(op: Op<Bitmask>, ranges: &[(u64, u64)]) -> anyhow::Result<()> {
+    let rules = ipv4_fragment_stmts(&op.into())?;
+    let field = expr::Expression::BinaryOperation(Box::new(expr::BinaryOperation::AND(
+      make_payload_field("ip", "frag-off"),
+      Number(0x7fff),
+    )));
+    let ranges = ranges.iter().map(|&(start, end)| start..=end).collect();
+    let expected = make_match(stmt::Operator::EQ, field, ranges_to_expr(ranges, 0x7fff)?);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].as_slice(), [expected]);
     Ok(())
+  }
+
+  #[test]
+  fn test_ipv4_fragment_constant_conditions() {
+    let impossible = Op::all(Op::FIRST_FRAG | Op::LAST_FRAG);
+    assert!(matches!(
+      ipv4_fragment_stmts(&impossible.into()),
+      Err(Error::MatchNothing)
+    ));
+    let always = Op::not_any(Op::FIRST_FRAG).or(Op::not_any(Op::IS_FRAG));
+    assert!(ipv4_fragment_stmts(&always).unwrap().is_empty());
   }
 
   fn action_rules(actions: &[TrafficFilterAction]) -> (StatementBranch<'static>, Option<ForwardingTargets>) {
