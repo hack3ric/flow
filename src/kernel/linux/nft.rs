@@ -299,7 +299,7 @@ impl Component {
       Dscp(ops) => range_stmt_branch(make_payload_field(ip_ver, "dscp"), ops, 0x3f)?,
       Fragment(ops) if afi == Afi::Ipv4 => ipv4_fragment_stmts(ops)?,
       Fragment(ops) => ipv6_fragment_stmts(ops)?,
-      FlowLabel(ops) => range_stmt_branch(make_payload_field("ip6", "flowlabel"), ops, 0x1fff)?,
+      FlowLabel(ops) => range_stmt_branch(make_payload_field("ip6", "flowlabel"), ops, 0xfffff)?,
     };
     Ok(result)
   }
