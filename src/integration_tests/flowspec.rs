@@ -31,7 +31,10 @@ async fn test_flow() -> anyhow::Result<()> {
         .with(IcmpType(Op::eq(3).into()))?
         .with(IcmpCode(Op::ge(2).and(Op::lt(13))))?,
     ),
-    ("flow4 {}", Flowspec::new_v4()),
+    (
+      "flow4 { length >= 0; }",
+      Flowspec::new_v4().with(PacketLen(Op::ge(0).into()))?,
+    ),
     (
       "flow6 { dst fec0:1122:3344:5566:7788:99aa:bbcc:ddee/128;
                tcp flags 0x03/0x0f && !0/0xff || 0x33/0x33;
@@ -51,7 +54,10 @@ async fn test_flow() -> anyhow::Result<()> {
         .with(DstPrefix("fd00::/8".parse()?, 0))?
         .with(FlowLabel(Op::eq(0x8e5).or(Op::eq(0x8e6))))?,
     ),
-    ("flow6 {}", Flowspec::new_v6()),
+    (
+      "flow6 { length >= 0; }",
+      Flowspec::new_v6().with(PacketLen(Op::ge(0).into()))?,
+    ),
   ])
   .await
 }

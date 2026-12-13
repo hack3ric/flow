@@ -1096,6 +1096,29 @@ mod tests {
   use test_case::test_case;
   use tokio::io::{AsyncWriteExt, duplex};
 
+  #[tokio::test]
+  async fn flowspec_withdrawal_boundaries() -> anyhow::Result<()> {
+    async fn withdraw(specs: &[u8]) -> Result<UpdateMessage<'static>> {
+      let mut buf = vec![0, 0];
+      extend_with_u16_len(&mut buf, |buf| {
+        buf.extend([PF_OPTIONAL, PathAttr::MpUnreachNlri as u8]);
+        extend_with_u8_len(buf, |buf| {
+          buf.extend([0, 2, 133]); // IPv6 flowspec
+          buf.extend_from_slice(specs);
+        });
+      });
+      UpdateMessage::read(&mut &buf[..]).await
+    }
+
+    // An empty list signals End-of-RIB. A zero-length entry is malformed.
+    assert_eq!(withdraw(&[]).await?.is_end_of_rib(), Some((Afi::Ipv6, NlriKind::Flow)));
+    assert!(withdraw(&[0]).await.is_err());
+    let msg = withdraw(&[3, 3, 0x81, 6]).await?;
+    assert_eq!(msg.withdrawn.unwrap().into_flow().unwrap().len(), 1);
+    assert!(withdraw(&[4, 3, 0x81, 6]).await.is_err());
+    Ok(())
+  }
+
   async fn read_flow_update(attrs: &[u8]) -> Result<UpdateMessage<'static>> {
     let mut buf = vec![0, 0]; // No withdrawn routes
     extend_with_u16_len(&mut buf, |buf| {

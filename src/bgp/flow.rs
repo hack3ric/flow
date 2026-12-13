@@ -102,9 +102,14 @@ impl Flowspec {
     } else {
       len_bytes[0].into()
     };
+    if len == 0 {
+      return Err(FlowError::Empty.into());
+    }
     let mut flow_reader = reader.take(len.into());
     let mut inner = BTreeSet::<ComponentStore>::new();
-    while let Some(comp) = Component::read(&mut flow_reader, afi).await? {
+    // Only the declared length ends a flowspec. EOF before then is truncation.
+    while flow_reader.limit() != 0 {
+      let comp = Component::read(&mut flow_reader, afi).await?;
       if inner.last().map(|x| x.0.kind() >= comp.kind()).unwrap_or(false) {
         return Err(FlowError::Unsorted.into()); // also probably duplicate
       }
@@ -300,14 +305,10 @@ impl Component {
     }
   }
 
-  pub async fn read<R: AsyncRead + Unpin>(reader: &mut R, afi: Afi) -> Result<Option<Self>> {
+  pub async fn read<R: AsyncRead + Unpin>(reader: &mut R, afi: Afi) -> Result<Self> {
     use ComponentKind as CK;
 
-    let kind = match reader.read_u8().await {
-      Ok(kind) => kind,
-      Err(error) if error.kind() == UnexpectedEof => return Ok(None),
-      Err(error) => return Err(error.into()),
-    };
+    let kind = reader.read_u8().await?;
     let result = match ComponentKind::from_repr(kind) {
       Some(CK::DstPrefix) if afi == Afi::Ipv4 => Self::parse_v4_prefix(Self::DstPrefix, reader).await?,
       Some(CK::SrcPrefix) if afi == Afi::Ipv4 => Self::parse_v4_prefix(Self::SrcPrefix, reader).await?,
@@ -326,7 +327,7 @@ impl Component {
       Some(CK::FlowLabel) => Self::FlowLabel(Ops::read(reader).await?),
       _ => return Err(FlowError::UnsupportedKind(kind).into()),
     };
-    Ok(Some(result))
+    Ok(result)
   }
 
   pub fn is_valid(&self, afi: Afi) -> bool {
@@ -854,6 +855,8 @@ pub trait OpKind {
 
 #[derive(Debug, Error)]
 pub enum FlowError {
+  #[error("empty flowspec")]
+  Empty,
   #[error("invalid component")]
   Invalid,
   #[error("duplicate component {0:?}")]
@@ -902,6 +905,28 @@ mod tests {
     let lower_offset = SrcPrefix("2001:db8::/32".parse()?, 0);
     let higher_offset = SrcPrefix("::1234:0:0:0:0/64".parse()?, 48);
     assert!(lower_offset < higher_offset);
+    Ok(())
+  }
+
+  #[test_case(Afi::Ipv4, &[0]; "empty")]
+  #[test_case(Afi::Ipv6, &[0xf0, 0]; "empty extended length")]
+  #[test_case(Afi::Ipv4, &[3]; "missing payload")]
+  #[test_case(Afi::Ipv4, &[6, 1, 24, 192, 0, 2]; "truncated after complete prefix")]
+  #[test_case(Afi::Ipv6, &[0xf0, 0xf0, 3, 0x81, 6]; "truncated extended length")]
+  #[tokio::test]
+  async fn test_invalid_flowspec_length(afi: Afi, mut bytes: &[u8]) {
+    assert!(Flowspec::read(&mut bytes, afi).await.is_err());
+  }
+
+  #[tokio::test]
+  async fn test_flowspec_boundaries() -> anyhow::Result<()> {
+    // Two complete flowspecs, each with one protocol component.
+    let mut bytes = &[3, 3, 0x81, 6, 3, 3, 0x81, 17][..];
+    for protocol in [6, 17] {
+      let expected = Flowspec::new_v4().with(Component::Protocol(Op::eq(protocol).into()))?;
+      assert_eq!(Flowspec::read_v4(&mut bytes).await?, Some(expected));
+    }
+    assert_eq!(Flowspec::read_v4(&mut bytes).await?, None);
     Ok(())
   }
 
