@@ -510,6 +510,22 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   let routes = get_ip_route(&handle, IpVersion::V4, table_id).await?;
   assert!(routes[0].attributes.contains(&RouteAttribute::Gateway(gw.into())));
 
+  // If the gateway changes back after a failed update, the cached attributes
+  // match again, but the forwarding route may no longer exist.
+  let forwarding = RouteMessageBuilder::<Ipv4Addr>::new()
+    .table_id(table_id)
+    .destination_prefix("172.29.0.0".parse()?, 16)
+    .build();
+  handle.route().del(forwarding).execute().await?;
+  handle.route().add(route("203.0.113.1".parse()?)).replace().execute().await?;
+  kernel.fail_next_route_install();
+  assert!(kernel.process(KernelEvent::Rescan).await.is_err());
+  assert_eq!(table_rules(&name).await?, initial);
+  handle.route().add(route(gw)).replace().execute().await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
+  assert_eq!(*table_rules(&name).await?[chain][0].expr, redirect_rule(table_id));
+
   handle.route().del(route(gw)).execute().await?;
   process_route_change(&mut kernel, target.into()).await?;
   assert_eq!(table_rules(&name).await?, initial);
@@ -527,6 +543,50 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   assert_eq!(replacement, replaced[&name].iter().map(|r| r.handle.unwrap()).collect());
   kernel.terminate().await;
   assert!(table_rules(&name).await?.is_empty());
+  remove_link(&handle, link).await?;
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_redirect_refresh_failure() -> anyhow::Result<()> {
+  let table_id = 0xffff0050;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
+  let old_link = create_dummy_link(&handle, "fd13::1/64".parse()?).await?;
+  let first = "2001:db8:5::/48";
+  let second = "2001:db8:6::/48";
+  for (prefix, target) in [(first, "fd13::2"), (second, "fd13::102")] {
+    let spec = Flowspec::new_v6().with(Component::DstPrefix(prefix.parse()?, 0))?;
+    let mut info = redirect_to(target.parse()?);
+    let drop = TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 0. };
+    info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
+    kernel.apply(&spec, None, &info).await?;
+  }
+  let parent = get_nft_stmts(&name, &name).await?;
+  check_redirect(&name, &parent[0], first, Some(table_id), DROP).await?;
+  check_redirect(&name, &parent[1], second, Some(table_id), DROP).await?;
+
+  // Linux removes both forwarding routes. Only the first target is still reachable.
+  remove_link(&handle, old_link).await?;
+  let link = create_dummy_link(&handle, "fd13::1/120".parse()?).await?;
+  kernel.fail_next_route_install();
+  let event = KernelEvent::RouteChanged("fd13::/64".parse()?);
+  assert!(matches!(
+    kernel.process(event).await,
+    Err(KernelError::RtNetlink(NetlinkError(_)))
+  ));
+  check_redirect(&name, &parent[0], first, None, DROP).await?;
+  check_redirect(&name, &parent[1], second, None, DROP).await?;
+  let routes = get_ip_route(&handle, IpVersion::V6, table_id).await?;
+  assert_eq!(routes.len(), 1);
+  assert_eq!(routes[0].header.kind, RouteType::Throw);
+
+  kernel.process(KernelEvent::Rescan).await?;
+  check_redirect(&name, &parent[0], first, Some(table_id), DROP).await?;
+  check_redirect(&name, &parent[1], second, None, DROP).await?;
+  let routes = get_ip_route(&handle, IpVersion::V6, table_id).await?;
+  assert_eq!(routes.len(), 2);
+  assert!(routes.iter().any(|r| r.attributes.contains(&RouteAttribute::Oif(link))));
+  kernel.terminate().await;
   remove_link(&handle, link).await?;
   Ok(())
 }

@@ -86,7 +86,10 @@ impl<K: Kernel> RtNetlink<K> {
     // Only installed routes may reserve prefixes in a shared table.
     let reachable = attrs.is_some();
     self.rules.entry(table_id).or_default().insert(prefix);
-    self.routes.insert(id, RouteEntry { prefix, next_hop, table_id, attrs });
+    self.routes.insert(
+      id,
+      RouteEntry { prefix, next_hop, table_id, attrs, needs_install: false },
+    );
     Ok((table_id, reachable))
   }
 
@@ -241,18 +244,37 @@ impl<K: Kernel> RtNetlink<K> {
       .collect()
   }
 
-  pub async fn resolve(&self, id: &K::Handle) -> Result<Option<Vec<RouteAttribute>>> {
+  /// Leave an unreachable route in place until the caller has disabled marking.
+  pub async fn refresh_forwarding(&mut self, id: &K::Handle) -> Result<Option<u32>> {
     let entry = &self.routes[id];
-    self.get_route(entry.prefix.afi(), entry.next_hop).await
+    let lookup = self.get_route(entry.prefix.afi(), entry.next_hop).await;
+    // Linux may have removed the old route. Once the lookup changes or fails,
+    // only a successful install can make the cached attributes reliable again.
+    let entry = self.routes.get_mut(id).unwrap();
+    entry.needs_install |= match &lookup {
+      Ok(attrs) => entry.attrs != *attrs,
+      Err(_) => true,
+    };
+    match lookup? {
+      Some(attrs) => self.update(id, Some(attrs)).await.map(Some),
+      None => Ok(None),
+    }
   }
 
-  pub async fn update(&mut self, id: &K::Handle, attrs: Option<Vec<RouteAttribute>>) -> Result<u32> {
+  pub async fn install_throw(&mut self, id: &K::Handle) -> Result<()> {
+    self.update(id, None).await?;
+    Ok(())
+  }
+
+  async fn update(&mut self, id: &K::Handle, attrs: Option<Vec<RouteAttribute>>) -> Result<u32> {
     let entry = &self.routes[id];
     let table = entry.table_id;
-    if entry.attrs != attrs {
+    if entry.needs_install {
       debug!("route attrs: {:?} -> {attrs:?}", entry.attrs);
       self.install(entry.prefix, table, attrs.as_deref()).await?;
-      self.routes.get_mut(id).unwrap().attrs = attrs;
+      let entry = self.routes.get_mut(id).unwrap();
+      entry.attrs = attrs;
+      entry.needs_install = false;
     }
     Ok(table)
   }
@@ -318,6 +340,7 @@ pub struct RouteEntry {
   next_hop: IpAddr,
   table_id: u32,
   attrs: Option<Vec<RouteAttribute>>,
+  needs_install: bool,
 }
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]

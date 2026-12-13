@@ -33,6 +33,21 @@ struct Redirect {
 }
 
 impl Redirect {
+  async fn refresh(&mut self, rtnl: &mut RtNetlink<Linux>, id: &BTreeSet<u32>) -> Result<()> {
+    // Only issue a mark while its forwarding route is installed.
+    match rtnl.refresh_forwarding(id).await {
+      Ok(Some(table)) => self.enable(table).await,
+      Ok(None) => {
+        self.disable().await?;
+        rtnl.install_throw(id).await
+      }
+      Err(error) => {
+        grace(self.disable().await, "failed to disable stale redirect");
+        Err(error)
+      }
+    }
+  }
+
   async fn enable(&mut self, table: u32) -> Result<()> {
     if self.rule.is_none() {
       self.rule = Some(self.chain.enable_redirect(table, self.sample).await?);
@@ -162,19 +177,18 @@ impl Kernel for Linux {
 
   async fn process(&mut self, event: KernelEvent) -> Result<()> {
     let Some(rtnl) = &mut self.rtnl else { return Ok(()) };
+    let mut first_error = None;
     for id in rtnl.affected(event) {
       let redirect = self.redirects.get_mut(&id).expect("missing action chain");
-      // A mark must only be issued while its forwarding route is installed.
-      let attrs = rtnl.resolve(&id).await?;
-      if attrs.is_none() {
-        redirect.disable().await?;
-        rtnl.update(&id, None).await?;
-      } else {
-        let table = rtnl.update(&id, attrs).await?;
-        redirect.enable(table).await?;
+      if let Err(error) = redirect.refresh(rtnl, &id).await {
+        if first_error.is_none() {
+          first_error = Some(error);
+        } else {
+          log::warn!("failed to refresh redirect {id:?}: {error}");
+        }
       }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
   }
 
   async fn terminate(self) {
