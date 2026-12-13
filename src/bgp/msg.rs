@@ -465,13 +465,7 @@ impl UpdateMessage<'static> {
         match PathAttr::from_repr(kind) {
           // Well-known attributes
           Some(
-            PathAttr::Origin
-            | PathAttr::AsPath
-            | PathAttr::NextHop
-            | PathAttr::MultiExitDesc
-            | PathAttr::LocalPref
-            | PathAttr::AtomicAggregate
-            | PathAttr::Aggregator,
+            PathAttr::Origin | PathAttr::AsPath | PathAttr::NextHop | PathAttr::LocalPref | PathAttr::AtomicAggregate,
           ) if flags & (PF_OPTIONAL | PF_PARTIAL) != 0 || flags & PF_TRANSITIVE == 0 => {
             let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
             withdraw.get_or_insert(AttrFlags(pattr_buf));
@@ -539,15 +533,6 @@ impl UpdateMessage<'static> {
             }
           }
 
-          Some(PathAttr::MultiExitDesc) => {
-            if len == 4 {
-              result.route_info.med = Some(pattrs_reader.read_u32().await?);
-            } else {
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(AttrLen(pattr_buf));
-            }
-          }
-
           Some(PathAttr::LocalPref) => {
             if len == 4 {
               result.route_info.local_pref = Some(pattrs_reader.read_u32().await?);
@@ -565,23 +550,28 @@ impl UpdateMessage<'static> {
             }
           }
 
-          Some(PathAttr::Aggregator) => {
-            if len == 6 {
-              result.route_info.aggregator = Some((pattrs_reader.read_u16().await?, pattrs_reader.read_u32().await?));
-            } else {
-              warn!("AGGREGATOR length is not 6, ignoring");
-            }
-          }
-
           // Known, optional, transitive attributes
           Some(
-            PathAttr::Communities
+            PathAttr::Aggregator
+            | PathAttr::Communities
             | PathAttr::ExtCommunities
             | PathAttr::Ipv6ExtCommunities
             | PathAttr::LargeCommunities,
-          ) if flags & (PF_OPTIONAL | PF_TRANSITIVE) == 0 => {
+          ) if flags & (PF_OPTIONAL | PF_TRANSITIVE) != (PF_OPTIONAL | PF_TRANSITIVE) => {
             let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
             withdraw.get_or_insert(AttrFlags(pattr_buf));
+          }
+
+          Some(PathAttr::Aggregator) => {
+            // Flow requires four-octet ASNs. Discard an incorrectly sized
+            // AGGREGATOR without losing the next attribute (RFC 7606 Section
+            // 7.7).
+            if len == 8 {
+              result.route_info.aggregator = Some((pattrs_reader.read_u32().await?, pattrs_reader.read_u32().await?));
+            } else {
+              warn!("AGGREGATOR length is {len}, expected 8, ignoring");
+              discard(take(&mut pattrs_reader, len.into())).await?;
+            }
           }
 
           Some(PathAttr::Communities) => {
@@ -643,11 +633,20 @@ impl UpdateMessage<'static> {
           }
 
           // Known, optional, non-transitive attributes
-          Some(PathAttr::MpReachNlri | PathAttr::MpUnreachNlri)
+          Some(PathAttr::MultiExitDesc | PathAttr::MpReachNlri | PathAttr::MpUnreachNlri)
             if flags & PF_OPTIONAL == 0 || flags & (PF_TRANSITIVE | PF_PARTIAL) != 0 =>
           {
             let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
             withdraw.get_or_insert(AttrFlags(pattr_buf));
+          }
+
+          Some(PathAttr::MultiExitDesc) => {
+            if len == 4 {
+              result.route_info.med = Some(pattrs_reader.read_u32().await?);
+            } else {
+              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
+              withdraw.get_or_insert(AttrLen(pattr_buf));
+            }
           }
 
           Some(PathAttr::MpReachNlri) => {
@@ -1086,7 +1085,63 @@ mod tests {
   use crate::bgp::Error;
   use smallvec::smallvec;
   use std::task::Poll;
+  use test_case::test_case;
   use tokio::io::{AsyncWriteExt, duplex};
+
+  async fn read_flow_update(attrs: &[u8]) -> Result<UpdateMessage<'static>> {
+    let mut buf = vec![0, 0]; // No withdrawn routes
+    extend_with_u16_len(&mut buf, |buf| {
+      // MP_REACH_NLRI for a flowspec matching destination 192.0.2.0/24.
+      buf.extend([PF_OPTIONAL, PathAttr::MpReachNlri as u8, 11]);
+      buf.extend([0, 1, 133, 0, 0, 5, 1, 24, 192, 0, 2]);
+      buf.extend([PF_WELL_KNOWN, PathAttr::Origin as u8, 1, Origin::Igp as u8]);
+      buf.extend([PF_WELL_KNOWN, PathAttr::AsPath as u8, 0]);
+      buf.extend_from_slice(attrs);
+      buf.extend([PF_WELL_KNOWN, PathAttr::LocalPref as u8, 4, 0, 0, 0, 100]);
+    });
+    UpdateMessage::read(&mut &buf[..]).await
+  }
+
+  #[test_case(0xc0; "optional transitive")]
+  #[test_case(0xe0; "partial")]
+  #[tokio::test]
+  async fn med_and_aggregator_preserve_flowspec(flags: u8) -> anyhow::Result<()> {
+    let msg = read_flow_update(&[
+      0x90, 4, 0, 4, 0, 0, 0, 123, // MED with extended length
+      flags, 7, 8, 0, 1, 0, 1, 192, 0, 2, 1, // AS65537, 192.0.2.1
+    ])
+    .await?;
+    assert_eq!(msg.route_info.med, Some(123));
+    assert_eq!(msg.route_info.aggregator, Some((65537, 0xc0000201)));
+    assert_eq!(msg.route_info.local_pref, Some(100));
+    assert_eq!(msg.nlri.unwrap().into_flow().unwrap().len(), 1);
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn discard_wrong_length_aggregator() -> anyhow::Result<()> {
+    let msg = read_flow_update(&[0xc0, 7, 6, 0xfd, 0xe8, 192, 0, 2, 1]).await?;
+    assert_eq!(msg.route_info.aggregator, None);
+    assert_eq!(msg.route_info.local_pref, Some(100));
+    assert!(msg.nlri.is_some());
+    Ok(())
+  }
+
+  #[test_case(&[0xc0, 4, 4, 0, 0, 0, 1]; "transitive MED")]
+  #[test_case(&[0x80, 7, 8, 0, 1, 0, 1, 192, 0, 2, 1]; "non-transitive AGGREGATOR")]
+  #[test_case(&[0x40, 7, 8, 0, 1, 0, 1, 192, 0, 2, 1]; "non-optional AGGREGATOR")]
+  #[test_case(&[0x80, 8, 4, 0xfd, 0xe8, 0, 1]; "non-transitive COMMUNITIES")]
+  #[tokio::test]
+  async fn invalid_attribute_flags_withdraw_flowspec(attrs: &[u8]) {
+    let error = read_flow_update(attrs).await.unwrap_err();
+    assert!(matches!(error, Error::Withdraw(AttrFlags(_), nlris) if nlris.len() == 1));
+  }
+
+  #[tokio::test]
+  async fn wrong_length_med_withdraws_flowspec() {
+    let error = read_flow_update(&[0x80, 4, 2, 0, 1]).await.unwrap_err();
+    assert!(matches!(error, Error::Withdraw(AttrLen(_), nlris) if nlris.len() == 1));
+  }
 
   async fn read_update_with_as_path(path: &[u8]) -> Result<UpdateMessage<'static>> {
     let mut buf = vec![0, 0]; // No withdrawn routes

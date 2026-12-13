@@ -176,7 +176,7 @@ pub struct RouteInfo<'a> {
   pub med: Option<u32>,
   pub local_pref: Option<u32>,
   pub atomic_aggregate: bool,
-  pub aggregator: Option<(u16, u32)>,
+  pub aggregator: Option<(u32, u32)>,
 
   /// Transitive but unrecognized path attributes.
   pub other_attrs: BTreeMap<u8, Cow<'a, [u8]>>,

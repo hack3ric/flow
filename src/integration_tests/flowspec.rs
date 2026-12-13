@@ -70,6 +70,7 @@ async fn test_flow_attr() -> anyhow::Result<()> {
       "flow4 { dst 10.0.0.0/8; length > 1024; } {
         bgp_path.prepend(114514);
         bgp_path.prepend(1919810);
+        bgp_med = 123;
         bgp_ext_community.add((unknown 0x8108, 1.1.1.1, 1234));
         bgp_ext_community.add((unknown 0x8006, 0, 0x453b8000));
         bgp_ext_community.add((unknown 0x010c, 172.20.0.1, 0));
@@ -79,6 +80,7 @@ async fn test_flow_attr() -> anyhow::Result<()> {
         .with(PacketLen(Op::gt(1024).into()))?,
       RouteInfo {
         as_path: smallvec_inline![AsSegment::Sequence(smallvec![1919810, 114514])],
+        med: Some(123),
         ext_comm: tfa_to_ext_comm([
           RtRedirect { rt: GlobalAdmin::Ipv4("1.1.1.1".parse()?), value: 1234 },
           TrafficRateBytes { desc: 0, rate: 3e3 },
