@@ -443,13 +443,18 @@ impl UpdateMessage<'static> {
     let mut withdraw = None;
 
     let read = async {
-      while let Ok(flags) = pattrs_reader.read_u8().await {
+      while pattrs_reader.limit() != 0 {
+        let flags = pattrs_reader.read_u8().await?;
         let kind = pattrs_reader.read_u8().await?;
         let len: u16 = if flags & PF_EXT_LEN == 0 {
           pattrs_reader.read_u8().await?.into()
         } else {
           pattrs_reader.read_u16().await?
         };
+        // Discarding a value stops at EOF, so check its declared length first.
+        if u64::from(len) > pattrs_reader.limit() {
+          return Err(io::Error::from(UnexpectedEof).into());
+        }
 
         if visited.contains(&kind) {
           if kind == PathAttr::MpReachNlri as u8 || kind == PathAttr::MpUnreachNlri as u8 {
@@ -687,8 +692,11 @@ impl UpdateMessage<'static> {
               // store transitive unknown attributes
               let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
               result.route_info.other_attrs.insert(kind, pattr_buf);
+            } else {
+              // Skip the entire optional non-transitive value before reading
+              // the next header.
+              discard(take(&mut pattrs_reader, len.into())).await?;
             }
-            // silently ignore optional non-transitive unrecognized attributes
           }
         }
 
@@ -1100,6 +1108,38 @@ mod tests {
       buf.extend([PF_WELL_KNOWN, PathAttr::LocalPref as u8, 4, 0, 0, 0, 100]);
     });
     UpdateMessage::read(&mut &buf[..]).await
+  }
+
+  #[tokio::test]
+  async fn skip_route_reflector_attributes() -> anyhow::Result<()> {
+    let msg = read_flow_update(&[
+      0x80, 9, 4, 10, 0, 0, 1, // ORIGINATOR_ID
+      0x80, 10, 4, 10, 0, 0, 2, // CLUSTER_LIST
+    ])
+    .await?;
+    assert!(msg.route_info.other_attrs.is_empty());
+    assert_eq!(msg.route_info.local_pref, Some(100));
+    assert_eq!(msg.nlri.unwrap().into_flow().unwrap().len(), 1);
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn skip_extended_length_attribute_and_keep_transitive_attribute() -> anyhow::Result<()> {
+    let mut attrs = vec![PF_OPTIONAL | PF_EXT_LEN, 240];
+    extend_with_u16_len(&mut attrs, |buf| buf.extend([0; 256]));
+    let transitive = [PF_OPTIONAL | PF_TRANSITIVE, 241, 2, 1, 2];
+    attrs.extend(transitive);
+    let msg = read_flow_update(&attrs).await?;
+    assert_eq!(msg.route_info.other_attrs.len(), 1);
+    assert_eq!(msg.route_info.other_attrs[&241].as_ref(), transitive);
+    assert_eq!(msg.route_info.local_pref, Some(100));
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn reject_truncated_unknown_optional_attribute() {
+    let error = read_flow_update(&[PF_OPTIONAL, 240, 20, 1, 2]).await.unwrap_err();
+    assert!(matches!(error, Error::Withdraw(MalformedAttrList, nlris) if nlris.len() == 1));
   }
 
   #[test_case(0xc0; "optional transitive")]
