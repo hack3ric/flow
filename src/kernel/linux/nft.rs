@@ -188,10 +188,9 @@ impl Flowspec {
       _ => return Err(Error::MatchNothing),
     };
 
-    // Generic th fields can read any transport header. RFC 8955 Section
-    // 4.2.2.4 restricts all port components to TCP or UDP, even when the
-    // port range itself matches every value.
-    let port_protocol = if ports {
+    // Keep the protocol restriction even when port or TCP flags expressions
+    // simplify away (RFC 8955 Sections 4.2.2.4 and 4.2.2.9).
+    let protocol_guard = if ports || tcp_flags {
       let protocol = set.get(&CK::Protocol).map(|c| &c.0);
       let allowed = [6, 17]
         .into_iter()
@@ -211,12 +210,13 @@ impl Flowspec {
     } else {
       None
     };
+    let guarded = protocol_guard.is_some();
     let result = self
       .components()
-      .filter(move |c| !ports || !matches!(c, Component::Protocol(_)))
+      .filter(move |c| !guarded || !matches!(c, Component::Protocol(_)))
       .map(move |x| x.to_nft_stmts(self.afi(), transport))
       .filter(|x| x.is_err() || x.as_ref().is_ok_and(|y| !y.is_empty()));
-    Ok(port_protocol.into_iter().map(Ok).chain(result))
+    Ok(protocol_guard.into_iter().map(Ok).chain(result))
   }
 }
 
@@ -868,6 +868,31 @@ mod tests {
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].len(), 1);
     assert_eq!(branches[0][0].as_slice(), [guard]);
+    Ok(())
+  }
+
+  #[test_case(None; "implicit TCP")]
+  #[test_case(Some(Op::eq(6).into()); "explicit TCP")]
+  #[test_case(Some(Op::eq(6).or(Op::eq(17))); "TCP or UDP")]
+  fn test_unrestricted_tcp_flags(protocol: Option<Ops<Numeric>>) -> anyhow::Result<()> {
+    let mut spec = Flowspec::new_v6().with(Component::TcpFlags(Op::all(0).into()))?;
+    if let Some(ops) = protocol {
+      spec.insert(Component::Protocol(ops))?;
+    }
+    let branches = spec.to_nft_stmts()?.collect::<Result<Vec<_>>>()?;
+    let tcp = make_match(stmt::Operator::EQ, make_meta(expr::MetaKey::L4proto), Number(6));
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].len(), 1);
+    assert_eq!(branches[0][0].as_slice(), [tcp]);
+    Ok(())
+  }
+
+  #[test]
+  fn test_tcp_flags_excluding_tcp() -> anyhow::Result<()> {
+    let spec = Flowspec::new_v4()
+      .with(Component::Protocol(Op::ne(6).into()))?
+      .with(Component::TcpFlags(Op::all(0).into()))?;
+    assert!(matches!(spec.to_nft_stmts(), Err(Error::MatchNothing)));
     Ok(())
   }
 

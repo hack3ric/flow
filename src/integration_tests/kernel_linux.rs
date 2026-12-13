@@ -605,7 +605,7 @@ async fn test_ipv6_fragment_matching() -> anyhow::Result<()> {
 }
 
 #[apply(test_local!)]
-async fn test_ports_only_match_tcp_and_udp() -> anyhow::Result<()> {
+async fn test_port_and_tcp_flags_protocols() -> anyhow::Result<()> {
   use nix::errno::Errno;
   use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn, sendto, socket};
   use std::os::fd::AsRawFd;
@@ -621,19 +621,24 @@ async fn test_ports_only_match_tcp_and_udp() -> anyhow::Result<()> {
   // ICMP echo request type/code and checksum occupy the same bytes as
   // TCP/UDP source port 2048 and destination port 63487.
   packet[20..24].copy_from_slice(&[8, 0, 0xf7, 0xff]);
+  packet[32] = 0x50; // TCP data offset of five words, with all flags clear.
   let drop = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);
-  for component in [
-    Component::SrcPort(Op::eq(2048).into()),
-    Component::DstPort(Op::eq(63487).into()),
-    Component::Port(Op::eq(2048).into()),
-    Component::Port(Op::eq(63487).into()),
+  let tcp_udp: &[u8] = &[6, 17];
+  for (component, protocols) in [
+    (Component::SrcPort(Op::eq(2048).into()), tcp_udp),
+    (Component::DstPort(Op::eq(63487).into()), tcp_udp),
+    (Component::Port(Op::eq(2048).into()), tcp_udp),
+    (Component::Port(Op::eq(63487).into()), tcp_udp),
+    (Component::TcpFlags(Op::all(0).into()), &[6]),
+    (Component::TcpFlags(Op::not_any(Op::SYN).into()), &[6]),
+    (Component::TcpFlags(Op::any(Op::SYN).into()), &[]),
   ] {
     let spec = Flowspec::new_v4().with(component)?;
     let id = kernel.apply(&spec, None, &drop).await?;
     for protocol in [1, 6, 17, 132] {
       packet[9] = protocol;
       let result = sendto(sock.as_raw_fd(), &packet, &addr, MsgFlags::empty());
-      let expected = if matches!(protocol, 6 | 17) {
+      let expected = if protocols.contains(&protocol) {
         Err(Errno::EPERM)
       } else {
         Ok(packet.len())
