@@ -45,7 +45,7 @@ impl Nftables {
         table: table.clone(),
         name: chain.clone(),
         _type: hooked.then_some(types::NfChainType::Filter),
-        hook: hooked.then_some(types::NfHook::Input),
+        hook: hooked.then_some(types::NfHook::Prerouting),
         prio: hooked.then_some(priority),
         ..Default::default()
       }));

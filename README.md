@@ -45,6 +45,8 @@ Allow only local AS (IBGP) and IPv6 loopback incoming IP for peer, and change li
 # flow run -b [::]:1179 -l 65001 -r 65001 -a ::1/128
 ```
 
+By default, Flow creates regular chains in the `ip` and `ip6` families for you to attach manually. Use `--hooked` to attach both chains to `prerouting` so Redirect-to-IP can mark packets before the routing decision. The default `--hook-priority` is `-150` (mangle), before destination NAT.
+
 The configuration options can be stored in a file and passed directly to Flow using the `-f` option:
 
 ```console

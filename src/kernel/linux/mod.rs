@@ -332,15 +332,16 @@ pub struct KernelArgs {
   #[arg(long, default_value_t = Cow::Borrowed("flowspecs"))]
   pub chain: Cow<'static, str>,
 
-  /// Attach both chains to the nftables input hook.
+  /// Attach both chains to prerouting so redirects set the packet mark before
+  /// the routing decision. This covers both local and transit traffic.
   ///
   /// Otherwise, jump or goto each chain from a base chain in the same
   /// family and table.
   #[arg(long)]
   pub hooked: bool,
 
-  /// Hook priority.
-  #[arg(long, value_name = "PRIO", default_value_t = 0)]
+  /// Prerouting priority. Defaults to mangle, before destination NAT.
+  #[arg(long, value_name = "PRIO", default_value_t = -150, allow_negative_numbers = true)]
   pub hook_priority: i32,
 
   #[command(flatten)]

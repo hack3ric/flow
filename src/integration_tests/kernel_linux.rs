@@ -467,6 +467,24 @@ async fn hooked_kernel(table_id: u32) -> anyhow::Result<(Linux, String)> {
 }
 
 #[apply(test_local!)]
+async fn test_hooked_prerouting() -> anyhow::Result<()> {
+  let (kernel, name) = hooked_kernel(0xffff0100).await?;
+  for afi in [Ipv4, Ipv6] {
+    let args = ["-n", "list", "chain", family_name(afi), &name, &name];
+    let result = get_current_ruleset_with_args_async(DEFAULT_NFT, args).await?;
+    let chain = result.objects.iter().find_map(|item| match item {
+      NfObject::ListObject(NfListObject::Chain(chain)) => Some(chain),
+      _ => None,
+    });
+    let chain = chain.expect("missing Flow chain");
+    assert_eq!(chain.hook, Some(nftables::types::NfHook::Prerouting));
+    assert_eq!(chain.prio, Some(-150));
+  }
+  kernel.terminate().await;
+  Ok(())
+}
+
+#[apply(test_local!)]
 async fn test_rule_handles_are_scoped_to_family() -> anyhow::Result<()> {
   let (mut kernel, _, name) = redirect_kernel(0xffff00d0).await?;
   let v4 = Flowspec::new_v4().with(Component::DstPrefix("192.0.2.0/24".parse()?, 0))?;
