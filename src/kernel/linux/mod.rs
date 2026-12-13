@@ -11,6 +11,7 @@ use itertools::Itertools;
 use nft::Nftables;
 use nftables::batch::Batch;
 use nftables::schema::NfCmd;
+use nftables::stmt::Statement;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +31,9 @@ pub struct Linux {
   rtnl_args: RtNetlinkArgs,
   #[serde(skip)]
   forwarding: BTreeMap<LinuxHandle, ForwardingState>,
+  // Shared limits without forwarding targets need no netlink monitoring.
+  #[serde(skip)]
+  rate_chains: BTreeMap<LinuxHandle, Nftables>,
 }
 
 // nftables assigns handles within a table, so the two families can share IDs.
@@ -171,6 +175,7 @@ impl Linux {
       retry_at: None,
       rtnl_args: rtnl,
       forwarding: BTreeMap::new(),
+      rate_chains: BTreeMap::new(),
     })
   }
 }
@@ -187,33 +192,34 @@ impl Kernel for Linux {
     let afi = spec.afi();
     let nft = self.nft(afi);
     let before = before.filter(|h| h.afi == afi).and_then(|h| h.rules.first().copied());
-    let mut batch = Batch::new();
-    let (mut actions, target) = info.to_nft_stmts(afi);
-    let state = target.map(|target| {
-      let chain = nft.action_chain(&mut batch);
-      for block in actions.drain(..) {
-        batch.add(chain.rule(block.into_vec(), None));
-      }
-      actions.push(chain.jump());
-      ForwardingState {
-        route: (!target.redirects.is_empty()).then(|| RouteEntry::new(spec.dst_prefix(), target.redirects)),
-        copies: target.copies,
-        chain,
-        sample: target.sample,
-        active: None,
-      }
-    });
-
     let mut total = 1usize;
-    let base = spec
+    let mut base = spec
       .to_nft_stmts()?
-      .chain((!actions.is_empty()).then_some(Ok(actions)))
       .map_ok(|branch| {
         let count = total;
         total *= branch.len();
         (branch, count)
       })
       .collect::<Result<Vec<_>, _>>()?;
+
+    // Each inline limit has its own bucket. All match alternatives of a
+    // flowspec must reach the same limit statement.
+    let mut batch = Batch::new();
+    let (mut actions, target) = info.to_nft_stmts(afi);
+    let shared_limit = total > 1 && actions.iter().flatten().any(|s| matches!(s, Statement::Limit(_)));
+    let chain = (target.is_some() || shared_limit).then(|| {
+      let chain = nft.action_chain(&mut batch);
+      for block in actions.drain(..) {
+        batch.add(chain.rule(block.into_vec(), None));
+      }
+      actions.push(chain.jump());
+      chain
+    });
+    if !actions.is_empty() {
+      let count = total;
+      total *= actions.len();
+      base.push((actions, count));
+    }
     let rules = (0..total).map(move |i| {
       (base.iter())
         .flat_map(|(x, v)| x[if x.len() == 1 { 0 } else { i / v % x.len() }].iter())
@@ -231,13 +237,24 @@ impl Kernel for Linux {
     let handle = LinuxHandle { afi, rules: nft.install(batch).await? };
     if handle.rules.len() != total {
       grace(
-        nft.remove_rules(handle.rules, state.as_ref().map(|r| &r.chain)).await,
+        nft.remove_rules(handle.rules, chain.as_ref()).await,
         "failed to roll back nftables rules",
       );
       return Err(Error::MissingRuleHandle);
     }
 
-    if let Some(mut state) = state {
+    if let Some(chain) = chain {
+      let Some(target) = target else {
+        self.rate_chains.insert(handle.clone(), chain);
+        return Ok(handle);
+      };
+      let mut state = ForwardingState {
+        route: (!target.redirects.is_empty()).then(|| RouteEntry::new(spec.dst_prefix(), target.redirects)),
+        copies: target.copies,
+        chain,
+        sample: target.sample,
+        active: None,
+      };
       // The fallback is already live. Keep its handle even if forwarding
       // cannot be activated until a route change or the next scan.
       let result = match self.connect_rtnl() {
@@ -253,13 +270,18 @@ impl Kernel for Linux {
   }
 
   async fn remove(&mut self, handle: &Self::Handle) {
-    let state = self.forwarding.remove(handle);
-    let chain = state.as_ref().map(|r| &r.chain);
+    let (chain, route) = match self.forwarding.remove(handle) {
+      Some(state) => (Some(state.chain), state.route),
+      None => (self.rate_chains.remove(handle), None),
+    };
     grace(
-      self.nft(handle.afi).remove_rules(handle.rules.iter().copied(), chain).await,
+      self
+        .nft(handle.afi)
+        .remove_rules(handle.rules.iter().copied(), chain.as_ref())
+        .await,
       "failed to remove nftables rules",
     );
-    if let (Some(rtnl), Some(mut route)) = (&mut self.rtnl, state.and_then(|s| s.route)) {
+    if let (Some(rtnl), Some(mut route)) = (&mut self.rtnl, route) {
       rtnl.release(&mut route).await;
     }
     if self.forwarding.is_empty() {
@@ -303,12 +325,13 @@ impl Kernel for Linux {
   async fn terminate(self) {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
-    for (id, state) in self.forwarding {
+    let forwarding = self.forwarding.into_iter().map(|(id, state)| (id, state.chain));
+    for (id, chain) in forwarding.chain(self.rate_chains) {
       let actions = match id.afi {
         Afi::Ipv4 => &mut v4,
         Afi::Ipv6 => &mut v6,
       };
-      actions.push((id.rules, state.chain));
+      actions.push((id.rules, chain));
     }
     self.nft4.terminate(v4.into_iter()).await;
     self.nft6.terminate(v6.into_iter()).await;

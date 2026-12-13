@@ -36,6 +36,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::rc::Rc;
 use std::time::Duration;
+use test_case::test_case;
 use tokio::select;
 use tokio::time::sleep;
 
@@ -971,6 +972,79 @@ async fn test_copy_activation_failure_keeps_fallback() -> anyhow::Result<()> {
   kernel.remove(&id).await;
   kernel.terminate().await;
   remove_link(&handle, link).await?;
+  Ok(())
+}
+
+#[apply(test_local!)]
+#[test_case(81, TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 1. }; "bytes")]
+#[test_case(82, TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0.1 }; "packets")]
+async fn test_port_alternatives_share_rate_limit(host: u8, rate: TrafficFilterAction) -> anyhow::Result<()> {
+  use tokio::net::UdpSocket;
+
+  let ip = Ipv4Addr::new(127, 0, 0, host);
+  let matching = UdpSocket::bind((ip, 0)).await?;
+  let other = UdpSocket::bind((ip, 0)).await?;
+  let dst = matching.local_addr()?;
+  let (mut kernel, name) = output_kernel(0xffff0160, Ipv4, &format!("ip daddr {ip}")).await?;
+  let initial = table_rules(Ipv4, &name).await?;
+  let spec = Flowspec::new_v4().with(Component::Port(Op::eq(dst.port().into()).into()))?;
+  let id = kernel.apply(&spec, None, &with_actions([rate])).await?;
+
+  // Drain the bucket through the destination port, allowing for the initial
+  // burst.
+  let packet = [0u8; 1500 - 20 - 8];
+  other.send_to(&packet, dst).await?;
+  let mut sent = 1;
+  loop {
+    match other.send_to(&packet, dst).await {
+      Err(error) if error.raw_os_error() == Some(libc::EPERM) => break,
+      Err(error) => return Err(error.into()),
+      Ok(_) => sent += 1,
+    }
+    assert!(sent < 16, "rate limit did not take effect");
+  }
+  // The same port now matches on the source side.
+  let result = matching.send_to(&packet, other.local_addr()?).await;
+  assert_eq!(
+    result.expect_err("source port got a separate bucket").raw_os_error(),
+    Some(libc::EPERM)
+  );
+
+  kernel.remove(&id).await;
+  assert_eq!(table_rules(Ipv4, &name).await?, initial);
+  close_output_kernel(kernel, Ipv4, &name).await
+}
+
+#[apply(test_local!)]
+async fn test_ipv6_fragment_rate_limits() -> anyhow::Result<()> {
+  use TrafficFilterAction::*;
+
+  let (mut kernel, _, name) = redirect_kernel(0xffff0170).await?;
+  let spec = Flowspec::new_v6().with(Component::Fragment(Op::not_any(Op::IS_FRAG).into()))?;
+  let info = with_actions([TrafficRateBytes { desc: 0, rate: 1500. }, TrafficRatePackets {
+    desc: 0,
+    rate: 10.,
+  }]);
+  kernel.apply(&spec, None, &info).await?;
+  let rules = table_rules(Ipv6, &name).await?;
+  let parent = &rules[&name];
+  // Packets without a fragment header and those with offset zero share both
+  // limits.
+  assert_eq!(parent.len(), 2);
+  let chain = action_chain(&parent[0].expr);
+  assert_eq!(action_chain(&parent[1].expr), chain);
+  let actions = &rules[chain];
+  assert_eq!(actions.len(), 3);
+  for (rule, rate) in [(&actions[0], 1500), (&actions[1], 10)] {
+    let [Statement::Limit(limit), DROP] = rule.expr.as_ref() else {
+      panic!("expected rate limit and drop: {rule:?}");
+    };
+    assert_eq!(limit.rate, rate);
+    assert_eq!(limit.inv, Some(true));
+  }
+  assert_eq!(*actions[2].expr, [ACCEPT]);
+  kernel.terminate().await;
+  assert!(table_rules(Ipv6, &name).await?.is_empty());
   Ok(())
 }
 
