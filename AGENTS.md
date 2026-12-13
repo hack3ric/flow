@@ -26,7 +26,7 @@ Use "flowspec" (like a normal English noun) instead of "Flowspec", "FlowSpec", "
 
 ## Testing
 
-Keep unit tests beside the implementation in a `#[cfg(test)]` module. Use descriptive names such as `test_flow_attr`, `#[test_case]` for parameterized cases, and Tokio for async tests. Put daemon and kernel scenarios in `src/integration_tests/`. Add regression cases for fixes. CI sets no coverage percentage.
+Keep unit tests beside the implementation in a `#[cfg(test)]` module. Use descriptive names such as `test_flow_attr`, `#[test_case]` for parameterized cases, and Tokio for async tests. Put daemon and kernel scenarios in `src/integration_tests/`. Add regression tests for non-trivial fixes. Prefer extending existing tests when practical. Avoid redundant coverage. CI sets no coverage percentage.
 
 - `cargo test -- --skip integration_tests` runs unit tests only.
 - `cargo xtask unshare test` runs the full Linux suite in isolated user and network namespaces. Install BIRD and ExaBGP first. Avoid running kernel tests as root on the host because network changes can persist.
