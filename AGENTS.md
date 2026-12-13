@@ -2,10 +2,10 @@
 
 ## Project Structure
 
-Flow receives BGP FlowSpec routes and translates them into Linux firewall rules and routing entries. The Rust 2024 workspace contains the `flow` binary and the `xtask/` development tools.
+Flow receives BGP flowspec routes and translates them into Linux firewall rules and routing entries. The Rust 2024 workspace contains the `flow` binary and the `xtask/` development tools.
 
 - `src/main.rs` runs the daemon and CLI. Define arguments in `src/args.rs` and handle local status queries in `src/ipc.rs`.
-- `src/bgp/` handles BGP sessions, message parsing, and FlowSpec routes.
+- `src/bgp/` handles BGP sessions, message parsing, and flowspec routes.
 - `src/kernel/linux/nft.rs` translates filters into nftables rules. `src/kernel/rtnl.rs` manages routes and policy rules.
 - `install/` contains systemd and sysusers files. `debian/` holds package maintenance scripts.
 
@@ -22,7 +22,7 @@ Follow `rustfmt.toml` with two-space indentation and a 120-column limit. Use `sn
 
 Inside comments and documentations, avoid Unicode section sign (§) and em dashes (—). When mentioning an RFC/draft section, simply use "Section".
 
-Use "flowspec" (like a normal English noun) instead of "Flowspec", "FlowSpec", "Flow-Spec", etc. *unless it's a verbatim reference*, like the draft name "BGP Flow-Spec Redirect-to-IP Action".s
+Use "flowspec" (like a normal English noun) instead of "Flowspec", "FlowSpec", "Flow-Spec", etc. *unless it's a verbatim reference*, like the draft name "BGP Flow-Spec Redirect-to-IP Action".
 
 ## Testing
 

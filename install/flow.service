@@ -1,5 +1,5 @@
 [Unit]
-Description = BGP Flowspec executor
+Description = BGP flowspec executor
 After = network.target
 
 [Service]

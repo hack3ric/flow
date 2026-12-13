@@ -83,9 +83,9 @@ impl ForwardingState {
   }
 
   async fn update(&mut self, rtnl: &mut RtNetlink, retry_redirect: bool) -> Result<()> {
-    // draft-16 Section 2.2: exclude unreachable targets before preferring
-    // copies. A local failure to install dup must not redirect the original
-    // packet.
+    // Prefer copies over redirects among reachable targets
+    // (draft-ietf-idr-flowspec-redirect-ip-16 Section 2.2).
+    // If installing dup fails, do not redirect the original packet.
     for &ip in self.copies.iter().rev() {
       if rtnl.lookup_target(ip).await?.is_some() {
         self.enable(Forwarding::Copy(ip)).await?;
