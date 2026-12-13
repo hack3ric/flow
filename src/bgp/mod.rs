@@ -35,6 +35,10 @@ use tokio::time::{Duration, Instant, sleep_until};
 #[cfg(test)]
 use {crate::integration_tests::TestEvent, tokio::sync::mpsc};
 
+// RFC 4271 Sections 8.2.2 and 10. The negotiated hold time only applies
+// after receiving the peer's OPEN.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(240);
+
 /// A (currently passive only) BGP session.
 ///
 /// Implemented RFCs:
@@ -90,7 +94,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
   pub async fn stop(&mut self) -> Result<()> {
     match &mut self.state {
       Idle | Connect | Active => {}
-      OpenSent { stream } | OpenConfirm { stream, .. } | Established { stream, .. } => {
+      OpenSent { stream, .. } | OpenConfirm { stream, .. } | Established { stream, .. } => {
         Notification::Cease.send(stream).await?;
       }
     }
@@ -122,7 +126,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     );
     open.send(&mut stream).await?;
     self.reader.clear();
-    replace_with_or_abort(&mut self.state, |_| OpenSent { stream });
+    self.state = OpenSent { stream, deadline: Instant::now() + OPEN_TIMEOUT };
     info!("accepting BGP connection from {addr}");
     Ok(())
   }
@@ -130,7 +134,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
   pub async fn next_event(&mut self) -> Result<SessionEvent> {
     match &mut self.state {
       Idle | Connect | Active => pending().await,
-      OpenSent { stream } => Ok(SessionEvent::Message(self.reader.read_frame(stream).await?)),
+      OpenSent { stream, deadline } => select! {
+        biased;
+        _ = sleep_until(*deadline) => Ok(SessionEvent::Tick(Instant::now())),
+        frame = self.reader.read_frame(stream) => Ok(SessionEvent::Message(frame?)),
+      },
       OpenConfirm { stream, timers, .. } => select! {
         frame = self.reader.read_frame(stream) => Ok(SessionEvent::Message(frame?)),
         inst = Timers::next_tick(timers) => Ok(SessionEvent::Tick(inst)),
@@ -165,7 +173,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
     match event {
       SessionEvent::Message(frame) => match &mut self.state {
-        OpenSent { stream } => match Message::parse(&frame, stream).await? {
+        OpenSent { stream, .. } => match Message::parse(&frame, stream).await? {
           Message::Open(remote_open) => {
             if !remote_open.bgp_mp.contains(&(Afi::Ipv4 as _, NlriKind::Flow as _))
               && !remote_open.bgp_mp.contains(&(Afi::Ipv6 as _, NlriKind::Flow as _))
@@ -182,7 +190,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             } else {
               Message::Keepalive.send(stream).await?;
               replace_with_or_abort(&mut self.state, |this| {
-                let OpenSent { stream } = this else { unreachable!() };
+                let OpenSent { stream, .. } = this else { unreachable!() };
                 let hold_time = min(self.config.hold_time, remote_open.hold_time);
                 let timers = Timers::new(hold_time);
                 OpenConfirm { stream, remote_open, timers }
@@ -244,12 +252,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         Idle | Connect | Active => unreachable!("message received while session is inactive"),
       },
       SessionEvent::Tick(inst) => match &mut self.state {
+        OpenSent { stream, .. } => Notification::HoldTimerExpired.send_and_return(stream).await?,
         OpenConfirm { stream, timers, .. } | Established { stream, timers, .. } => {
           if let Some(timers) = timers {
             timers.process_tick(inst, stream).await?;
           }
         }
-        Idle | Connect | Active | OpenSent { .. } => unreachable!("timer event in state without timers"),
+        Idle | Connect | Active => unreachable!("timer event in state without timers"),
       },
       SessionEvent::Kernel(event) => {
         debug_assert!(matches!(self.state, Established { .. }));
@@ -276,7 +285,7 @@ pub enum State<S: AsyncRead + AsyncWrite + Unpin> {
   Idle,
   Connect, // never used in passive mode
   Active,
-  OpenSent { stream: S },
+  OpenSent { stream: S, deadline: Instant },
   OpenConfirm { stream: S, remote_open: OpenMessage<'static>, timers: Option<Timers> },
   Established { stream: S, remote_open: OpenMessage<'static>, timers: Option<Timers> },
 }
@@ -462,7 +471,41 @@ mod tests {
   use clap::Parser;
   use test_case::test_case;
   use tokio::io::{AsyncWriteExt, duplex};
-  use tokio::time::advance;
+  use tokio::time::{advance, timeout};
+
+  #[tokio::test(start_paused = true)]
+  async fn open_sent_timeout_allows_reconnect() -> anyhow::Result<()> {
+    let config = RunArgs::try_parse_from(["run", "--dry-run", "--hold-time", "0"])?;
+    let (tx, _rx) = mpsc::channel(1);
+    let mut session = Session::new(config, tx).await?;
+    let addr = "[::1]:179".parse()?;
+    let (stream, mut peer) = duplex(1024);
+    session.accept(stream, addr).await?;
+    assert!(matches!(Message::read_raw(&mut peer).await?, Message::Open(_)));
+
+    // Neither a partial OPEN nor cancellation by the daemon's select loop
+    // should restart the four-minute deadline.
+    assert!(timeout(Duration::from_secs(239), session.next_event()).await.is_err());
+    peer.write_all(&[0xff; 8]).await?;
+    let event = timeout(Duration::from_secs(2), session.next_event()).await?;
+    assert!(matches!(
+      session.handle_event(event).await,
+      Err(Error::Notification(Notification::HoldTimerExpired))
+    ));
+    assert!(matches!(
+      Message::read_raw(&mut peer).await?,
+      Message::Notification(Notification::HoldTimerExpired)
+    ));
+    assert!(matches!(session.state(), Active));
+
+    let (stream, mut peer) = duplex(1024);
+    session.accept(stream, addr).await?;
+    OpenMessage::with_caps(65000, 90, 1).send(&mut peer).await?;
+    let event = session.next_event().await;
+    session.handle_event(event).await?;
+    assert!(matches!(session.state(), OpenConfirm { timers: None, .. }));
+    Ok(())
+  }
 
   #[test_case(&[]; "end of rib")]
   #[test_case(&[24, 192, 0, 2]; "prefix withdrawal")]
