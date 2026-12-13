@@ -447,6 +447,70 @@ async fn process_until(kernel: &mut Linux, expected: KernelEvent) -> anyhow::Res
 }
 
 #[apply(test_local!)]
+async fn test_port_fallback_runs_once() -> anyhow::Result<()> {
+  use TrafficFilterAction::*;
+  use nftables::stmt::Counter;
+  use tokio::net::UdpSocket;
+
+  ensure_root();
+  ensure_loopback_up().await?;
+  let (name, _, cli) = prepare_kernel_test(0xffff0070).await?;
+  let Command::Run(mut args) = cli.command else {
+    unreachable!()
+  };
+  args.kernel.hooked = true;
+  let mut kernel = Linux::new(args.kernel).await?;
+  let ip = Ipv4Addr::new(127, 0, 0, 70);
+  let matching = UdpSocket::bind((ip, 0)).await?;
+  let other = UdpSocket::bind((ip, 0)).await?;
+  let port = matching.local_addr()?.port();
+  let spec = Flowspec::new_v4()
+    .with(Component::DstPrefix(IpAddr::V4(ip).into(), 0))?
+    .with(Component::Port(Op::eq(port.into()).into()))?;
+  let info = RouteInfo {
+    ext_comm: [
+      RedirectToIp { ip: Ipv4Addr::UNSPECIFIED.into(), copy: false },
+      TrafficRateBytes { desc: 0, rate: 100000. },
+      TrafficAction { terminal: false, sample: false },
+    ]
+    .into_iter()
+    .map(|a| a.into_ext_comm().left().unwrap())
+    .collect(),
+    ..Default::default()
+  };
+  kernel.apply(&spec, None, &info).await?;
+  let rules = table_rules(&name).await?;
+  let chain = action_chain(&rules[&name][0].expr);
+  // Count visits to the fallback and to the next rule in the parent chain.
+  let status = tokio::process::Command::new("nft")
+    .arg(format!(
+      "insert rule inet {name} {chain} counter; add rule inet {name} {name} ip daddr {ip} counter"
+    ))
+    .status()
+    .await?;
+  assert!(status.success());
+  for src in [&matching, &other] {
+    for dst in [&matching, &other] {
+      src.send_to(&[1], dst.local_addr()?).await?;
+      tokio::time::timeout(Duration::from_secs(1), dst.recv(&mut [0])).await??;
+    }
+  }
+  let table = get_current_ruleset_with_args_async(DEFAULT_NFT, ["-n", "list", "table", "inet", &name]).await?;
+  let mut counts = BTreeMap::new();
+  for item in table.objects.iter() {
+    if let NfObject::ListObject(NfListObject::Rule(rule)) = item
+      && let Some(Statement::Counter(Counter::Anonymous(Some(counter)))) = rule.expr.last()
+    {
+      counts.insert(rule.chain.as_ref(), counter.packets.unwrap());
+    }
+  }
+  kernel.terminate().await;
+  assert_eq!(counts[chain], 3); // source, destination, or both
+  assert_eq!(counts[name.as_str()], 4);
+  Ok(())
+}
+
+#[apply(test_local!)]
 async fn test_redirect_activation_retry() -> anyhow::Result<()> {
   let table_id = 0xffff0060;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;

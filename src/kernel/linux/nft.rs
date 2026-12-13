@@ -225,11 +225,19 @@ impl Component {
 
       Port(ops) => {
         let th = th?;
-        range_stmt(make_payload_field(th, "dport"), ops, 0xffff)?
-          .into_iter()
-          .chain(range_stmt(make_payload_field(th, "sport"), ops, 0xffff)?)
-          .map(|x| smallvec_inline![x])
-          .collect()
+        let Some(ports) = range_expr(ops, 0xffff)? else {
+          return Ok(StatementBranch::new());
+        };
+        // A nonterminal action returns to the next alternative. Only take
+        // the source-port branch if the destination did not already match.
+        let dst = make_payload_field(th, "dport");
+        smallvec![
+          smallvec_inline![make_match(stmt::Operator::EQ, dst.clone(), ports.clone())],
+          smallvec![
+            make_match(stmt::Operator::EQ, make_payload_field(th, "sport"), ports.clone()),
+            make_match(stmt::Operator::NEQ, dst, ports),
+          ],
+        ]
       }
       DstPort(ops) => range_stmt_branch(make_payload_field(th?, "dport"), ops, 0xffff)?,
       SrcPort(ops) => range_stmt_branch(make_payload_field(th?, "sport"), ops, 0xffff)?,
@@ -276,11 +284,7 @@ impl Component {
         let mask = if afi == Afi::Ipv4 { 0b1111 } else { 0b1110 };
         let tt = ops.to_truth_table();
         let tt = tt.shrink(mask);
-        let valid_set = [0b0001, 0b0010, 0b1010, 0b0100, 0b1000].into_iter().collect();
-        let mut new_set: BTreeSet<_> = tt.possible_values_masked().intersection(&valid_set).copied().collect();
-        new_set.remove(&0b1010).then(|| new_set.insert(0b1000));
-
-        let mut iter = new_set.into_iter().peekable();
+        let values = tt.possible_values_masked();
         let mut branch = StatementBranch::new();
 
         let frag_off = if afi == Afi::Ipv4 {
@@ -294,39 +298,33 @@ impl Component {
           make_exthdr("frag", "more-fragments", 0)
         };
 
-        // DF (IPv4)
-        if let Some(0b0001) = iter.peek() {
-          iter.next();
-          branch.push(smallvec_inline![make_match(
-            stmt::Operator::EQ,
-            make_payload_raw(expr::PayloadBase::NH, 17, 1),
-            Number(1),
-          )]);
-        }
-        // IsF: {ip,frag} frag-off != 0
-        if let Some(0b0010) = iter.peek() {
-          iter.next();
+        // IsF already covers LF (nonzero offset with MF cleared).
+        if values.contains(&Op::IS_FRAG) {
           branch.push(smallvec_inline![make_match(
             stmt::Operator::NEQ,
             frag_off.clone(),
             Number(0)
           )]);
+        } else if values.contains(&Op::LAST_FRAG) || values.contains(&(Op::LAST_FRAG | Op::IS_FRAG)) {
+          branch.push(smallvec![
+            make_match(stmt::Operator::NEQ, frag_off.clone(), Number(0)),
+            make_match(stmt::Operator::EQ, mf.clone(), Number(0)),
+          ]);
         }
         // FF: {ip,frag} frag-off == 0 && MF == 1
-        if let Some(0b0100) = iter.peek() {
-          iter.next();
+        if values.contains(&Op::FIRST_FRAG) {
           branch.push(smallvec![
-            make_match(stmt::Operator::EQ, frag_off.clone(), Number(0)),
-            make_match(stmt::Operator::EQ, mf.clone(), Number(1)),
+            make_match(stmt::Operator::EQ, frag_off, Number(0)),
+            make_match(stmt::Operator::EQ, mf, Number(1)),
           ]);
         }
-        // LF: {ip,frag} frag-off != 0 && MF == 0
-        if let Some(0b1000) = iter.peek() {
-          iter.next();
-          branch.push(smallvec![
-            make_match(stmt::Operator::NEQ, frag_off, Number(0)),
-            make_match(stmt::Operator::EQ, mf, Number(0)),
-          ]);
+        // DF (IPv4) is independent of the other fields.
+        if values.contains(&Op::DONT_FRAG) {
+          let df = make_payload_raw(expr::PayloadBase::NH, 17, 1);
+          for block in &mut branch {
+            block.push(make_match(stmt::Operator::EQ, df.clone(), Number(0)));
+          }
+          branch.push(smallvec_inline![make_match(stmt::Operator::EQ, df, Number(1))]);
         }
         branch
       }
@@ -524,6 +522,10 @@ pub(crate) fn range_stmt<'a>(
   ops: &Ops<Numeric>,
   max: u64,
 ) -> Result<Option<stmt::Statement<'a>>> {
+  Ok(range_expr(ops, max)?.map(|right| make_match(stmt::Operator::EQ, left, right)))
+}
+
+fn range_expr(ops: &Ops<Numeric>, max: u64) -> Result<Option<expr::Expression<'static>>> {
   let ranges = ops.to_ranges();
   if is_sorted_ranges_always_true(&ranges) {
     return Ok(None);
@@ -561,7 +563,7 @@ pub(crate) fn range_stmt<'a>(
       .collect();
     expr::Expression::Named(expr::NamedExpression::Set(allowed))
   };
-  Ok(Some(make_match(stmt::Operator::EQ, left, right)))
+  Ok(Some(right))
 }
 
 pub(crate) fn range_stmt_branch<'a>(
@@ -736,6 +738,23 @@ mod tests {
   use super::*;
   use TrafficFilterAction::*;
   use test_case::test_case;
+
+  #[test]
+  fn fragment_alternatives_are_disjoint() -> anyhow::Result<()> {
+    let flags = Op::DONT_FRAG | Op::IS_FRAG | Op::LAST_FRAG;
+    let component = Component::Fragment(Op::any(flags).into());
+    let rules = component.to_nft_stmts(Afi::Ipv4, Transport::Unknown)?;
+    // Last fragments are covered by the offset check. A packet with DF
+    // set must only take the dedicated DF branch.
+    assert_eq!(rules.len(), 2);
+    let df = make_payload_raw(expr::PayloadBase::NH, 17, 1);
+    let offset = make_payload_field("ip", "frag-off");
+    let fragment = make_match(stmt::Operator::NEQ, offset, Number(0));
+    let no_df = make_match(stmt::Operator::EQ, df.clone(), Number(0));
+    assert_eq!(rules[0].as_slice(), [fragment, no_df]);
+    assert_eq!(rules[1].as_slice(), [make_match(stmt::Operator::EQ, df, Number(1))]);
+    Ok(())
+  }
 
   fn action_rules(actions: &[TrafficFilterAction]) -> (StatementBranch<'static>, Option<RedirectTarget>) {
     let mut info = RouteInfo::default();
