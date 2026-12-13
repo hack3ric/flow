@@ -405,7 +405,8 @@ impl RouteInfo<'_> {
       }
       // Only excess traffic hits this drop. Under-limit packets continue in the
       // next rule.
-      block.push(make_limit(true, rate, unit, "second"));
+      let (count, per) = normalize_rate(rate, unit);
+      block.push(make_limit(true, count, unit, per));
       block.push(DROP);
       rules.push(std::mem::take(&mut block));
     }
@@ -436,12 +437,48 @@ pub(crate) fn make_match<'a>(
   stmt::Statement::Match(stmt::Match { left, right, op })
 }
 
-pub(crate) fn make_limit<'a>(over: bool, rate: f32, unit: &'a str, per: &'a str) -> stmt::Statement<'a> {
+// Linux byte buckets start full and hold count + burst bytes. Allow one
+// standard Ethernet MTU or one second of traffic, whichever is larger.
+const MIN_BYTE_BUCKET: u32 = 1500;
+
+// nft accepts integer counts. Choose the closest positive rate that fits
+// the bucket, breaking ties in favor of shorter periods.
+fn normalize_rate(rate: f32, unit: &str) -> (u32, &'static str) {
+  let rate = f64::from(rate);
+  let mut best = ((rate.round() as u32).max(1), "second");
+  // Longer periods can only use the spare capacity in a minimum-size
+  // bucket. Even a week in nanoseconds times this capacity fits in u64.
+  let max_count = if unit == "bytes" { MIN_BYTE_BUCKET } else { u32::MAX };
+  let mut error = (f64::from(best.0) - rate).abs();
+  for (seconds, per) in [(60, "minute"), (3600, "hour"), (86_400, "day"), (604_800, "week")] {
+    if error == 0. {
+      break;
+    }
+    let count = (rate * seconds as f64).round().max(1.);
+    if count > f64::from(max_count) {
+      break;
+    }
+    let count = count as u32;
+    let candidate_error = (f64::from(count) / seconds as f64 - rate).abs();
+    if candidate_error < error {
+      best = (count, per);
+      error = candidate_error;
+    }
+  }
+  best
+}
+
+pub(crate) fn make_limit<'a>(over: bool, rate: u32, unit: &'a str, per: &'a str) -> stmt::Statement<'a> {
+  let burst = if unit == "bytes" {
+    MIN_BYTE_BUCKET.saturating_sub(rate)
+  } else {
+    0
+  };
   stmt::Statement::Limit(stmt::Limit {
-    rate: rate.round() as u32,
+    rate,
     rate_unit: Some(unit.into()),
     per: Some(per.into()),
-    burst: Some(0),
+    burst: Some(burst),
     burst_unit: Some("bytes".into()),
     inv: Some(over),
   })
@@ -767,6 +804,25 @@ mod tests {
     info.to_nft_stmts(Afi::Ipv4)
   }
 
+  #[test_case(100., "packets", 100, "second", 0)]
+  #[test_case(0.25, "packets", 15, "minute", 0)]
+  #[test_case(1. / 86_400., "packets", 1, "day", 0)]
+  #[test_case(2000.125, "packets", 7_200_450, "hour", 0)]
+  #[test_case(f32::MIN_POSITIVE, "bytes", 1, "week", 1499)]
+  #[test_case(0.01, "bytes", 36, "hour", 1464)]
+  #[test_case(0.5, "bytes", 30, "minute", 1470)]
+  #[test_case(24.5, "bytes", 1470, "minute", 30)]
+  #[test_case(25.5, "bytes", 26, "second", 1474)]
+  #[test_case(1000.125, "bytes", 1000, "second", 500)]
+  #[test_case(2000.125, "bytes", 2000, "second", 0)]
+  fn normalized_rate(rate: f32, unit: &str, count: u32, per: &str, burst: u32) {
+    assert_eq!(normalize_rate(rate, unit), (count, per));
+    let stmt::Statement::Limit(limit) = make_limit(true, count, unit, per) else {
+      unreachable!()
+    };
+    assert_eq!(limit.burst, Some(burst));
+  }
+
   #[test_case(true, 0.)]
   #[test_case(false, 100.)]
   fn redirect_terminates_before_policing_and_marking(terminal: bool, rate: f32) {
@@ -782,6 +838,7 @@ mod tests {
     if rate == 0. {
       assert_eq!(rules[0].as_slice(), [DROP]);
     } else {
+      let rate = rate as u32;
       assert_eq!(rules[0].as_slice(), [make_limit(true, rate, "bytes", "second"), DROP]);
       assert_eq!(rules[1].as_slice(), [make_limit(true, rate, "packets", "second"), DROP]);
       assert_eq!(
@@ -810,10 +867,10 @@ mod tests {
     assert_eq!(rules.len(), 3);
     assert_eq!(rules[0].as_slice(), [
       stmt::Statement::Dup(stmt::Dup { addr: Str("192.0.2.1".into()), dev: None }),
-      make_limit(true, 1000., "bytes", "second"),
+      make_limit(true, 1000, "bytes", "second"),
       DROP,
     ]);
-    assert_eq!(rules[1].as_slice(), [make_limit(true, 100., "packets", "second"), DROP]);
+    assert_eq!(rules[1].as_slice(), [make_limit(true, 100, "packets", "second"), DROP]);
     let mut expected = vec![mangle_stmt(make_payload_field("ip", "dscp"), Number(15))];
     if terminal {
       expected.push(ACCEPT);

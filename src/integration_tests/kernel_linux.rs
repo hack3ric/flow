@@ -59,7 +59,7 @@ async fn test_order() -> anyhow::Result<()> {
     vec![
       prefix_stmt("daddr", "10.0.0.0/10".parse()?).unwrap(),
       range_stmt(make_payload_field("ip", "length"), &Op::gt(1024).into(), 0xffff)?.unwrap(),
-      make_limit(true, 79500000., "bytes", "second"),
+      make_limit(true, 79500000, "bytes", "second"),
       DROP,
     ],
     vec![
@@ -446,20 +446,24 @@ async fn process_until(kernel: &mut Linux, expected: KernelEvent) -> anyhow::Res
   }
 }
 
+async fn hooked_kernel(table_id: u32) -> anyhow::Result<(Linux, String)> {
+  ensure_root();
+  ensure_loopback_up().await?;
+  let (name, _, cli) = prepare_kernel_test(table_id).await?;
+  let Command::Run(mut args) = cli.command else {
+    unreachable!()
+  };
+  args.kernel.hooked = true;
+  Ok((Linux::new(args.kernel).await?, name))
+}
+
 #[apply(test_local!)]
 async fn test_port_fallback_runs_once() -> anyhow::Result<()> {
   use TrafficFilterAction::*;
   use nftables::stmt::Counter;
   use tokio::net::UdpSocket;
 
-  ensure_root();
-  ensure_loopback_up().await?;
-  let (name, _, cli) = prepare_kernel_test(0xffff0070).await?;
-  let Command::Run(mut args) = cli.command else {
-    unreachable!()
-  };
-  args.kernel.hooked = true;
-  let mut kernel = Linux::new(args.kernel).await?;
+  let (mut kernel, name) = hooked_kernel(0xffff0070).await?;
   let ip = Ipv4Addr::new(127, 0, 0, 70);
   let matching = UdpSocket::bind((ip, 0)).await?;
   let other = UdpSocket::bind((ip, 0)).await?;
@@ -507,6 +511,73 @@ async fn test_port_fallback_runs_once() -> anyhow::Result<()> {
   kernel.terminate().await;
   assert_eq!(counts[chain], 3); // source, destination, or both
   assert_eq!(counts[name.as_str()], 4);
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_byte_rate_fallback_bucket() -> anyhow::Result<()> {
+  use tokio::net::UdpSocket;
+
+  let (mut kernel, _) = hooked_kernel(0xffff0090).await?;
+  let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await?;
+  let addr = socket.local_addr()?;
+  let spec = Flowspec::new_v6()
+    .with(Component::DstPrefix(addr.ip().into(), 0))?
+    .with(Component::Protocol(Op::eq(17).into()))?
+    .with(Component::DstPort(Op::eq(addr.port().into()).into()))?;
+  for rate in [0.01, 1000.125] {
+    let mut info = redirect_to(Ipv6Addr::UNSPECIFIED);
+    let action = TrafficFilterAction::TrafficRateBytes { desc: 0, rate };
+    info.ext_comm.insert(action.into_ext_comm().left().unwrap());
+    let id = kernel.apply(&spec, None, &info).await?;
+
+    // The first 1500-byte IPv6 packet should drain the bucket. A marker
+    // after withdrawal lets us check that only the second packet was dropped.
+    socket.send_to(&[1; 1500 - 40 - 8], addr).await?;
+    socket.send_to(&[2; 1500 - 40 - 8], addr).await?;
+    kernel.remove(&id).await;
+    socket.send_to(&[3], addr).await?;
+    for expected in [1, 3] {
+      let mut buf = [0];
+      tokio::time::timeout(Duration::from_secs(1), socket.recv(&mut buf)).await??;
+      assert_eq!(buf, [expected], "rate {rate} bytes/s");
+    }
+  }
+  kernel.terminate().await;
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_redirect_fractional_fallback_rates() -> anyhow::Result<()> {
+  use TrafficFilterAction::*;
+  let table_id = 0xffff0080;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
+  let link = create_dummy_link(&handle, "fd18::1/64".parse()?).await?;
+  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:8::/48".parse()?, 0))?;
+  let mut info = redirect_to("fd18::2".parse()?);
+  for action in [
+    TrafficRateBytes { desc: 0, rate: 0.01 },
+    TrafficRatePackets { desc: 0, rate: 0.25 },
+  ] {
+    info.ext_comm.insert(action.into_ext_comm().left().unwrap());
+  }
+  kernel.apply(&spec, None, &info).await?;
+  let active = table_rules(&name).await?;
+  let chain = action_chain(&active[&name][0].expr);
+  assert_eq!(*active[chain][0].expr, redirect_rule(table_id));
+  let fallback = &active[chain][1..];
+  for (rule, rate, per) in [(&fallback[0], 36, "hour"), (&fallback[1], 15, "minute")] {
+    let [Statement::Limit(limit), DROP] = rule.expr.as_ref() else {
+      panic!("expected rate limit and drop: {rule:?}");
+    };
+    assert_eq!(limit.rate, rate);
+    assert_eq!(limit.per.as_deref(), Some(per));
+    assert_eq!(limit.inv, Some(true));
+  }
+  remove_link(&handle, link).await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  assert_eq!(table_rules(&name).await?[chain], fallback);
+  kernel.terminate().await;
   Ok(())
 }
 
@@ -592,7 +663,7 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   assert_eq!(chain, action_chain(&parent[1].expr));
   let fallback = &initial[chain];
   assert_eq!(fallback.len(), 1);
-  assert_eq!(*fallback[0].expr, [make_limit(true, 1000., "bytes", "second"), DROP]);
+  assert_eq!(*fallback[0].expr, [make_limit(true, 1000, "bytes", "second"), DROP]);
   let route = |gateway| {
     RouteMessageBuilder::<Ipv4Addr>::new()
       .destination_prefix(target, 32)
