@@ -1438,6 +1438,35 @@ async fn test_redirect_target_mixed_families() -> anyhow::Result<()> {
 }
 
 #[apply(test_local!)]
+async fn test_ipv4_redirect_via_ipv6_gateway() -> anyhow::Result<()> {
+  let table_id = 0xffff0180;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
+  let link = create_dummy_link(&handle, "fd21::1/64".parse()?).await?;
+  let gateway: Ipv6Addr = "fd21::2".parse()?;
+  let target: Ipv6Addr = "fd22::2".parse()?;
+  let route = RouteMessageBuilder::<Ipv6Addr>::new()
+    .destination_prefix(target, 128)
+    .output_interface(link)
+    .gateway(gateway)
+    .build();
+  handle.route().add(route).execute().await?;
+
+  let spec = Flowspec::new_v4().with(Component::DstPrefix("192.0.2.0/24".parse()?, 0))?;
+  kernel.apply(&spec, None, &redirect_to(target)).await?;
+  let routes = get_ip_route(&handle, IpVersion::V4, table_id).await?;
+  assert_eq!(routes.len(), 1);
+  assert!(routes[0].attributes.contains(&RouteAttribute::Via(RouteVia::Inet6(gateway))));
+  assert!(routes[0].attributes.contains(&RouteAttribute::Oif(link)));
+  let rules = table_rules(Ipv4, &name).await?;
+  let chain = action_chain(&rules[&name][0].expr);
+  assert_eq!(*rules[chain][0].expr, redirect_rule(table_id));
+
+  kernel.terminate().await;
+  remove_link(&handle, link).await?;
+  Ok(())
+}
+
+#[apply(test_local!)]
 async fn test_redirect_refresh_failure() -> anyhow::Result<()> {
   let table_id = 0xffff0050;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;

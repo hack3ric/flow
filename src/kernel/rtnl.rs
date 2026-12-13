@@ -323,10 +323,14 @@ impl RtNetlink {
       })
       .collect::<Vec<_>>();
     if !has_gateway {
-      if let (Afi::Ipv4, IpAddr::V6(v6)) = (prefix_afi, ip) {
-        attrs.push(RouteAttribute::Via(RouteVia::Inet6(v6)));
-      } else {
-        attrs.push(RouteAttribute::Gateway(ip.into()));
+      attrs.push(RouteAttribute::Gateway(ip.into()));
+    }
+    // IPv4 routes require RTA_VIA for both on-link and resolved IPv6 next hops.
+    if prefix_afi == Afi::Ipv4 {
+      for attr in &mut attrs {
+        if let RouteAttribute::Gateway(RouteAddress::Inet6(gateway)) = attr {
+          *attr = RouteAttribute::Via(RouteVia::Inet6(*gateway));
+        }
       }
     }
     attrs
