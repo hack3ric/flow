@@ -116,7 +116,7 @@ impl Kernel for Linux {
       }
       actions.push(chain.jump());
       Redirect {
-        route: RouteEntry::new(spec.dst_prefix(), target.ip),
+        route: RouteEntry::new(spec.dst_prefix(), target.ips),
         chain,
         sample: target.sample,
         rule: None,

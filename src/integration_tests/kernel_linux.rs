@@ -26,7 +26,7 @@ use nftables::stmt::Statement;
 use rand::Rng;
 use rand::distr::Alphanumeric;
 use rtnetlink::Error::NetlinkError;
-use rtnetlink::packet_route::route::{RouteAttribute, RouteHeader, RouteType};
+use rtnetlink::packet_route::route::{RouteAttribute, RouteHeader, RouteScope, RouteType, RouteVia};
 use rtnetlink::{IpVersion, RouteMessageBuilder};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -741,6 +741,110 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   kernel.terminate().await;
   assert!(table_rules(&name).await?.is_empty());
   remove_link(&handle, link).await?;
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_redirect_target_failover() -> anyhow::Result<()> {
+  use TrafficFilterAction::*;
+  let table_id = 0xffff00b0;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
+  let link = create_dummy_link(&handle, "198.18.10.1/24".parse()?).await?;
+  let dst = "172.30.0.0/16";
+  let spec = Flowspec::new_v4().with(Component::DstPrefix(dst.parse()?, 0))?;
+  let mut info = RouteInfo::default();
+  let backup = "198.18.10.2".parse::<Ipv4Addr>()?;
+  let preferred = "198.18.11.2".parse::<Ipv4Addr>()?;
+  for ip in [preferred, "224.0.0.1".parse()?, backup] {
+    let action = RedirectToIp { ip: ip.into(), copy: false };
+    info.ext_comm.insert(action.into_ext_comm().left().unwrap());
+  }
+  let drop = TrafficRateBytes { desc: 0, rate: 0. };
+  info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
+  let id = kernel.apply(&spec, None, &info).await?;
+  let parent = get_nft_stmts(&name, &name).await?;
+  check_redirect(&name, &parent[0], dst, Some(table_id), DROP).await?;
+  let active = table_rules(&name).await?;
+  let check_gateway = async |ip: Ipv4Addr| -> anyhow::Result<()> {
+    let routes = get_ip_route(&handle, IpVersion::V4, table_id).await?;
+    assert_eq!(routes.len(), 1);
+    assert!(
+      routes[0].attributes.contains(&RouteAttribute::Gateway(ip.into())),
+      "expected {ip}, got {routes:?}"
+    );
+    Ok(())
+  };
+  check_gateway(backup).await?;
+
+  // A change to an unselected target can change the preferred route.
+  let route = RouteMessageBuilder::<Ipv4Addr>::new()
+    .destination_prefix(preferred, 32)
+    .scope(RouteScope::Link)
+    .output_interface(link)
+    .build();
+  let prefix = IpPrefix::from(IpAddr::V4(preferred));
+  handle.route().add(route.clone()).execute().await?;
+  process_until(&mut kernel, KernelEvent::RouteChanged(prefix)).await?;
+  check_gateway(preferred).await?;
+  handle.route().del(route).execute().await?;
+  process_until(&mut kernel, KernelEvent::RouteDeleted {
+    table_id: RouteHeader::RT_TABLE_MAIN.into(),
+    prefix,
+  })
+  .await?;
+  check_gateway(backup).await?;
+  assert_eq!(table_rules(&name).await?, active);
+
+  remove_link(&handle, link).await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  check_redirect(&name, &parent[0], dst, None, DROP).await?;
+  let link = create_dummy_link(&handle, "198.18.10.1/24".parse()?).await?;
+  kernel.process(KernelEvent::RouteChanged("198.18.10.0/24".parse()?)).await?;
+  check_gateway(backup).await?;
+  check_redirect(&name, &parent[0], dst, Some(table_id), DROP).await?;
+  kernel.remove(&id).await;
+  assert!(get_ip_route(&handle, IpVersion::V4, table_id).await?.is_empty());
+  kernel.terminate().await;
+  remove_link(&handle, link).await?;
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_redirect_target_mixed_families() -> anyhow::Result<()> {
+  let table_id = 0xffff00c0;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
+  let link4 = create_dummy_link(&handle, "198.18.12.1/24".parse()?).await?;
+  let dst = "172.31.0.0/16";
+  let spec = Flowspec::new_v4().with(Component::DstPrefix(dst.parse()?, 0))?;
+  let v4: Ipv4Addr = "198.18.12.2".parse()?;
+  let v6: Ipv6Addr = "fd19::2".parse()?;
+  let mut info = redirect_to(v6);
+  let action = TrafficFilterAction::RedirectToIp { ip: v4.into(), copy: false };
+  info.ext_comm.insert(action.into_ext_comm().left().unwrap());
+  kernel.apply(&spec, None, &info).await?;
+  let active = table_rules(&name).await?;
+  let routes = get_ip_route(&handle, IpVersion::V4, table_id).await?;
+  assert_eq!(routes.len(), 1);
+  assert!(routes[0].attributes.contains(&RouteAttribute::Gateway(v4.into())));
+
+  // The preferred IPv6 target now resolves. A failed installation must
+  // leave the usable IPv4 redirect active, with a retry on the next scan.
+  let link6 = create_dummy_link(&handle, "fd19::1/64".parse()?).await?;
+  kernel.fail_next_route_install();
+  kernel.process(KernelEvent::RuleChanged(IpPrefix::V6_ALL)).await?;
+  assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
+  assert_eq!(table_rules(&name).await?, active);
+  kernel.process(KernelEvent::Rescan).await?;
+  let preferred = get_ip_route(&handle, IpVersion::V4, table_id).await?;
+  assert_eq!(preferred.len(), 1);
+  assert!(preferred[0].attributes.contains(&RouteAttribute::Via(RouteVia::Inet6(v6))));
+
+  remove_link(&handle, link6).await?;
+  kernel.process(KernelEvent::RouteChanged("fd19::/64".parse()?)).await?;
+  assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
+  assert_eq!(table_rules(&name).await?, active);
+  kernel.terminate().await;
+  remove_link(&handle, link4).await?;
   Ok(())
 }
 

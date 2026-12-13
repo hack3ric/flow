@@ -335,8 +335,8 @@ impl Component {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) struct RedirectTarget {
-  pub ip: IpAddr,
+pub(super) struct RedirectTargets {
+  pub ips: Vec<IpAddr>,
   pub sample: bool,
 }
 
@@ -353,10 +353,11 @@ fn redirect_stmts(table_id: u32, sample: bool) -> Vec<stmt::Statement<'static>> 
 }
 
 impl RouteInfo<'_> {
-  pub(super) fn to_nft_stmts(&self, afi: Afi) -> (StatementBranch<'static>, Option<RedirectTarget>) {
+  pub(super) fn to_nft_stmts(&self, afi: Afi) -> (StatementBranch<'static>, Option<RedirectTargets>) {
     use TrafficFilterAction::*;
 
-    let mut redirect = None;
+    let mut targets = Vec::new();
+    let mut copy_target = None;
     let mut byte_rate = None;
     let mut packet_rate = None;
     let mut marking = None;
@@ -369,7 +370,8 @@ impl RouteInfo<'_> {
       .chain(self.ipv6_ext_comm.iter().copied().filter_map(Ipv6ExtCommunity::action));
     for action in actions {
       match action {
-        RedirectToIp { ip, copy } => redirect = Some((ip, copy)),
+        RedirectToIp { ip, copy: false } => targets.push(ip),
+        RedirectToIp { ip, copy: true } => copy_target = Some(ip),
         TrafficRateBytes { rate, .. } => byte_rate = Some(rate),
         TrafficRatePackets { rate, .. } => packet_rate = Some(rate),
         TrafficMarking { dscp } => marking = Some(dscp),
@@ -382,18 +384,21 @@ impl RouteInfo<'_> {
     let mut block = StatementBlock::new();
     let log = sample.then(|| stmt::Statement::Log(Some(stmt::Log::new(None))));
 
-    // Keep the original actions installed even when a redirect is active.
-    // A copy remains inline and leaves the original subject to those actions.
-    let target = match redirect {
-      Some((ip, false)) => Some(RedirectTarget { ip, sample }),
-      Some((ip, true)) => {
+    // An inline copy cannot participate in policy routing. Keep it separate
+    // so it never displaces a forwarding candidate.
+    let target = if targets.is_empty() {
+      if let Some(ip) = copy_target {
         block.push(stmt::Statement::Dup(stmt::Dup {
           addr: Str(ip.to_string().into()),
           dev: None,
         }));
-        None
       }
-      None => None,
+      None
+    } else {
+      // The community sets are ordered by family and address. Reserved
+      // bits can give the same target multiple wire representations.
+      targets.dedup();
+      Some(RedirectTargets { ips: targets, sample })
     };
 
     for (rate, unit) in [(byte_rate, "bytes"), (packet_rate, "packets")] {
@@ -793,7 +798,7 @@ mod tests {
     Ok(())
   }
 
-  fn action_rules(actions: &[TrafficFilterAction]) -> (StatementBranch<'static>, Option<RedirectTarget>) {
+  fn action_rules(actions: &[TrafficFilterAction]) -> (StatementBranch<'static>, Option<RedirectTargets>) {
     let mut info = RouteInfo::default();
     for action in actions {
       match action.into_ext_comm() {
@@ -834,7 +839,7 @@ mod tests {
       TrafficRatePackets { desc: 0, rate },
       TrafficMarking { dscp: 15 },
     ]);
-    assert_eq!(route, Some(RedirectTarget { ip, sample: true }));
+    assert_eq!(route, Some(RedirectTargets { ips: vec![ip], sample: true }));
     if rate == 0. {
       assert_eq!(rules[0].as_slice(), [DROP]);
     } else {
@@ -851,6 +856,37 @@ mod tests {
       mangle_stmt(make_meta(expr::MetaKey::Mark), Number(234)),
       ACCEPT,
     ]);
+  }
+
+  #[test]
+  fn redirect_candidates_ignore_reserved_bits_and_keep_fallback() {
+    let mut info = RouteInfo::default();
+    for flags in [0, 0xfe] {
+      info
+        .ext_comm
+        .insert(ExtCommunity::from_bytes([0x01, 0x0c, 192, 0, 2, 1, 0, flags]));
+    }
+    let v6 = "2001:db8::1".parse().unwrap();
+    info.ipv6_ext_comm.insert(Ipv6ExtCommunity::new(true, 0x0c, v6, 0));
+    info.ipv6_ext_comm.insert(Ipv6ExtCommunity::new(true, 0x0c, v6, 0x8000));
+    let drop = TrafficRateBytes { desc: 0, rate: 0. };
+    info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
+    let (rules, targets) = info.to_nft_stmts(Afi::Ipv4);
+    assert_eq!(targets.unwrap().ips, ["192.0.2.1".parse().unwrap(), IpAddr::V6(v6)]);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].as_slice(), [DROP]);
+  }
+
+  #[test]
+  fn invalid_copy_does_not_displace_forwarding_target() {
+    let ip = "192.0.2.1".parse().unwrap();
+    let (rules, targets) = action_rules(&[
+      RedirectToIp { ip, copy: false },
+      RedirectToIp { ip: "ff02::1".parse().unwrap(), copy: true },
+      TrafficRatePackets { desc: 0, rate: 0. },
+    ]);
+    assert_eq!(targets.unwrap().ips, [ip]);
+    assert_eq!(rules[0].as_slice(), [DROP]);
   }
 
   #[test_case(false)]

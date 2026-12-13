@@ -224,17 +224,33 @@ impl RtNetlink {
 
   /// Leave an unreachable route in place until the caller has disabled marking.
   pub async fn refresh_forwarding(&mut self, entry: &mut RouteEntry, activating: bool) -> Result<Option<u32>> {
-    let lookup = self.get_route(entry.prefix.afi(), entry.next_hop).await;
-    // A previous mark insertion may have failed after installing the route.
-    // On activation, reinstall even if a deletion notification is still queued.
-    entry.needs_install |= match &lookup {
-      Ok(attrs) => (activating && attrs.is_some()) || entry.attrs != *attrs,
-      Err(_) => true,
-    };
-    match lookup? {
-      Some(attrs) => self.update(entry, Some(attrs)).await.map(Some),
-      None => Ok(None),
+    // Preserve the previous preference for the last community, but only
+    // select a target once its forwarding route is usable (draft-16 §2.2).
+    let mut first_error = None;
+    for i in (0..entry.targets.len()).rev() {
+      let target = entry.targets[i];
+      let result = match self.get_route(entry.prefix.afi(), target).await {
+        Ok(None) => continue,
+        Ok(Some(attrs)) => {
+          // On activation, reinstall even if a deletion event is still queued.
+          entry.needs_install |= activating;
+          self.update(entry, Some(attrs)).await
+        }
+        Err(error) => Err(error),
+      };
+      match result {
+        Ok(table) => return Ok(Some(table)),
+        Err(error) => {
+          debug!("failed to redirect {} to {target}: {error}", entry.prefix);
+          first_error.get_or_insert(error);
+        }
+      }
     }
+    if let Some(error) = first_error {
+      entry.needs_install = true;
+      return Err(error);
+    }
+    Ok(None)
   }
 
   pub async fn install_throw(&mut self, entry: &mut RouteEntry) -> Result<()> {
@@ -244,7 +260,7 @@ impl RtNetlink {
 
   async fn update(&mut self, entry: &mut RouteEntry, attrs: Option<Vec<RouteAttribute>>) -> Result<u32> {
     let table = match entry.table_id {
-      Some(table) if !entry.needs_install => return Ok(table),
+      Some(table) if !entry.needs_install && entry.attrs == attrs => return Ok(table),
       Some(table) => {
         debug!("route attrs: {:?} -> {attrs:?}", entry.attrs);
         self.install(entry.prefix, table, attrs.as_deref()).await?;
@@ -316,7 +332,7 @@ impl RtNetlink {
 #[derive(Debug, Clone)]
 pub struct RouteEntry {
   prefix: IpPrefix,
-  next_hop: IpAddr,
+  targets: Vec<IpAddr>,
   // Pending redirects own no routing table resources until add succeeds.
   table_id: Option<u32>,
   attrs: Option<Vec<RouteAttribute>>,
@@ -324,20 +340,21 @@ pub struct RouteEntry {
 }
 
 impl RouteEntry {
-  pub fn new(prefix: IpPrefix, next_hop: IpAddr) -> Self {
-    Self { prefix, next_hop, table_id: None, attrs: None, needs_install: true }
+  pub fn new(prefix: IpPrefix, targets: Vec<IpAddr>) -> Self {
+    Self { prefix, targets, table_id: None, attrs: None, needs_install: true }
   }
 
   pub fn affected(&mut self, event: KernelEvent) -> bool {
+    let matches_target = |prefix: IpPrefix| self.targets.iter().any(|&ip| prefix.contains(ip));
     match event {
       // The managed destination need not contain the redirect's next hop.
       KernelEvent::RouteDeleted { table_id, prefix } if Some(table_id) == self.table_id && prefix == self.prefix => {
         self.needs_install = true;
         true
       }
-      KernelEvent::RouteChanged(prefix) | KernelEvent::RouteDeleted { prefix, .. } => prefix.contains(self.next_hop),
+      KernelEvent::RouteChanged(prefix) | KernelEvent::RouteDeleted { prefix, .. } => matches_target(prefix),
       // Retrying a pending install on its own policy rule rollback would loop.
-      KernelEvent::RuleChanged(prefix) => self.table_id.is_some() && prefix.contains(self.next_hop),
+      KernelEvent::RuleChanged(prefix) => self.table_id.is_some() && matches_target(prefix),
       KernelEvent::Rescan => true,
     }
   }
