@@ -484,14 +484,15 @@ async fn test_hooked_prerouting() -> anyhow::Result<()> {
   Ok(())
 }
 
-async fn ipv4_output_kernel(table_id: u32, dst: Ipv4Addr) -> anyhow::Result<(Linux, String)> {
+async fn output_kernel(table_id: u32, afi: Afi, filter: &str) -> anyhow::Result<(Linux, String)> {
   let (kernel, _, name) = redirect_kernel(table_id).await?;
+  let family = family_name(afi);
   // Check each fragment before connection tracking can reassemble it.
   // A drop at the output hook returns EPERM to the sending socket.
   let status = tokio::process::Command::new("nft")
     .arg(format!(
-      "add chain ip {name} out {{ type filter hook output priority -450; }}; \
-       add rule ip {name} out ip daddr {dst} jump {name}"
+      "add chain {family} {name} out {{ type filter hook output priority -450; }}; \
+       add rule {family} {name} out {filter} jump {name}"
     ))
     .status()
     .await?;
@@ -499,10 +500,10 @@ async fn ipv4_output_kernel(table_id: u32, dst: Ipv4Addr) -> anyhow::Result<(Lin
   Ok((kernel, name))
 }
 
-async fn close_output_kernel(kernel: Linux, name: &str) -> anyhow::Result<()> {
+async fn close_output_kernel(kernel: Linux, afi: Afi, name: &str) -> anyhow::Result<()> {
   assert!(
     tokio::process::Command::new("nft")
-      .arg(format!("delete chain ip {name} out"))
+      .arg(format!("delete chain {} {name} out", family_name(afi)))
       .status()
       .await?
       .success()
@@ -518,7 +519,7 @@ async fn test_ipv4_fragment_matching() -> anyhow::Result<()> {
   use std::os::fd::AsRawFd;
 
   let dst = Ipv4Addr::new(127, 0, 0, 77);
-  let (mut kernel, name) = ipv4_output_kernel(0xffff0110, dst).await?;
+  let (mut kernel, name) = output_kernel(0xffff0110, Ipv4, &format!("ip daddr {dst}")).await?;
   let sock = socket(AddressFamily::Inet, SockType::Raw, SockFlag::empty(), SockProtocol::Raw)?;
   let addr = SockaddrIn::from(std::net::SocketAddrV4::new(dst, 0));
   let mut packet = [0u8; 28]; // IPv4 header and eight bytes of payload
@@ -550,7 +551,57 @@ async fn test_ipv4_fragment_matching() -> anyhow::Result<()> {
     }
     kernel.remove(&id).await;
   }
-  close_output_kernel(kernel, &name).await
+  close_output_kernel(kernel, Ipv4, &name).await
+}
+
+#[apply(test_local!)]
+async fn test_ipv6_fragment_matching() -> anyhow::Result<()> {
+  use nix::errno::Errno;
+  use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn6, sendto, socket};
+  use std::os::fd::AsRawFd;
+
+  let (mut kernel, name) = output_kernel(0xffff0140, Ipv6, "ip6 daddr ::1 ip6 flowlabel 0x12345").await?;
+  let sock = socket(
+    AddressFamily::Inet6,
+    SockType::Raw,
+    SockFlag::empty(),
+    SockProtocol::Raw,
+  )?;
+  let addr = SockaddrIn6::from(std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0));
+  let mut packet = [0u8; 56]; // IPv6 header, optional Fragment header and eight bytes of payload
+  packet[..4].copy_from_slice(&0x60012345u32.to_be_bytes());
+  packet[7] = 64;
+  packet[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+  packet[24..40].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+  packet[40] = 253; // Experimental next header
+  let drop = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);
+
+  // No Fragment header, atomic, first, middle, last.
+  let headers = [None, Some(0u16), Some(1), Some(9), Some(16)];
+  for (ops, expected) in [
+    (Op::any(Op::FIRST_FRAG).into(), [false, false, true, false, false]),
+    (Op::any(Op::IS_FRAG).into(), [false, false, false, true, true]),
+    (Op::any(Op::LAST_FRAG).into(), [false, false, false, false, true]),
+    (Op::not_any(Op::FIRST_FRAG).into(), [true, true, false, true, true]),
+    (Op::not_any(Op::IS_FRAG).into(), [true, true, true, false, false]),
+    (Op::any(Op::IS_FRAG).and(Op::not_any(Op::LAST_FRAG)), [
+      false, false, false, true, false,
+    ]),
+  ] {
+    let spec = Flowspec::new_v6().with(Component::Fragment(ops))?;
+    let id = kernel.apply(&spec, None, &drop).await?;
+    for (header, matched) in headers.into_iter().zip(expected) {
+      packet[5] = if header.is_some() { 16 } else { 8 };
+      packet[6] = if header.is_some() { 44 } else { 253 };
+      packet[42..44].copy_from_slice(&header.unwrap_or_default().to_be_bytes());
+      let bytes = &packet[..40 + usize::from(packet[5])];
+      let result = sendto(sock.as_raw_fd(), bytes, &addr, MsgFlags::empty());
+      let expected = if matched { Err(Errno::EPERM) } else { Ok(bytes.len()) };
+      assert_eq!(result, expected, "{spec}, fragment header {header:?}");
+    }
+    kernel.remove(&id).await;
+  }
+  close_output_kernel(kernel, Ipv6, &name).await
 }
 
 #[apply(test_local!)]
@@ -560,7 +611,7 @@ async fn test_ports_only_match_tcp_and_udp() -> anyhow::Result<()> {
   use std::os::fd::AsRawFd;
 
   let dst = Ipv4Addr::new(127, 0, 0, 78);
-  let (mut kernel, name) = ipv4_output_kernel(0xffff0120, dst).await?;
+  let (mut kernel, name) = output_kernel(0xffff0120, Ipv4, &format!("ip daddr {dst}")).await?;
   let sock = socket(AddressFamily::Inet, SockType::Raw, SockFlag::empty(), SockProtocol::Raw)?;
   let addr = SockaddrIn::from(std::net::SocketAddrV4::new(dst, 0));
   let mut packet = [0u8; 40];
@@ -591,13 +642,13 @@ async fn test_ports_only_match_tcp_and_udp() -> anyhow::Result<()> {
     }
     kernel.remove(&id).await;
   }
-  close_output_kernel(kernel, &name).await
+  close_output_kernel(kernel, Ipv4, &name).await
 }
 
 #[apply(test_local!)]
 async fn test_dscp_not_equal_zero() -> anyhow::Result<()> {
   let dst = Ipv4Addr::new(127, 0, 0, 79);
-  let (mut kernel, name) = ipv4_output_kernel(0xffff0130, dst).await?;
+  let (mut kernel, name) = output_kernel(0xffff0130, Ipv4, &format!("ip daddr {dst}")).await?;
   let socket = tokio::net::UdpSocket::bind((dst, 0)).await?;
   let addr = socket.local_addr()?;
   let spec = Flowspec::new_v4().with(Component::Dscp(Op::ne(0).into()))?;
@@ -610,7 +661,7 @@ async fn test_dscp_not_equal_zero() -> anyhow::Result<()> {
     let error = socket.send_to(b"marked", addr).await.unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EPERM));
   }
-  close_output_kernel(kernel, &name).await
+  close_output_kernel(kernel, Ipv4, &name).await
 }
 
 #[apply(test_local!)]
@@ -651,7 +702,7 @@ fn with_actions(actions: impl IntoIterator<Item = TrafficFilterAction>) -> Route
 #[apply(test_local!)]
 async fn test_copy_packets() -> anyhow::Result<()> {
   use TrafficFilterAction::*;
-  use nix::sys::socket::{AddressFamily, LinkAddr, SockFlag, SockProtocol, SockType, recvfrom, socket};
+  use nix::sys::socket::{AddressFamily, LinkAddr, SockFlag, SockProtocol, SockType, bind, recvfrom, socket};
   use std::os::fd::AsRawFd;
   use tokio::net::UdpSocket;
 
@@ -677,6 +728,12 @@ async fn test_copy_packets() -> anyhow::Result<()> {
       SockFlag::SOCK_NONBLOCK,
       SockProtocol::EthAll,
     )?;
+    // Exclude loopback traffic from concurrent packet tests.
+    let link_addr = nix::ifaddrs::getifaddrs()?
+      .filter_map(|iface| iface.address?.as_link_addr().copied())
+      .find(|addr| addr.ifindex() == link as usize)
+      .expect("missing dummy link address");
+    bind(tap.as_raw_fd(), &link_addr)?;
     let udp = UdpSocket::bind((local.parse::<IpAddr>()?, 0)).await?;
     let addr = udp.local_addr()?;
     // Both source and destination match the port. Only one copy should leave.

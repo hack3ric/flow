@@ -298,37 +298,7 @@ impl Component {
       }
       Dscp(ops) => range_stmt_branch(make_payload_field(ip_ver, "dscp"), ops, 0x3f)?,
       Fragment(ops) if afi == Afi::Ipv4 => ipv4_fragment_stmts(ops)?,
-      Fragment(ops) => {
-        let tt = ops.to_truth_table();
-        let tt = tt.shrink(0b1110);
-        let values = tt.possible_values_masked();
-        let mut branch = StatementBranch::new();
-
-        let frag_off = make_exthdr("frag", "frag-off", 0);
-        let mf = make_exthdr("frag", "more-fragments", 0);
-
-        // IsF already covers LF (nonzero offset with MF cleared).
-        if values.contains(&Op::IS_FRAG) {
-          branch.push(smallvec_inline![make_match(
-            stmt::Operator::NEQ,
-            frag_off.clone(),
-            Number(0)
-          )]);
-        } else if values.contains(&Op::LAST_FRAG) || values.contains(&(Op::LAST_FRAG | Op::IS_FRAG)) {
-          branch.push(smallvec![
-            make_match(stmt::Operator::NEQ, frag_off.clone(), Number(0)),
-            make_match(stmt::Operator::EQ, mf.clone(), Number(0)),
-          ]);
-        }
-        // FF: frag-off == 0 && MF == 1
-        if values.contains(&Op::FIRST_FRAG) {
-          branch.push(smallvec![
-            make_match(stmt::Operator::EQ, frag_off, Number(0)),
-            make_match(stmt::Operator::EQ, mf, Number(1)),
-          ]);
-        }
-        branch
-      }
+      Fragment(ops) => ipv6_fragment_stmts(ops)?,
       FlowLabel(ops) => range_stmt_branch(make_payload_field("ip6", "flowlabel"), ops, 0x1fff)?,
     };
     Ok(result)
@@ -379,6 +349,45 @@ fn ipv4_fragment_stmts(ops: &Ops<Bitmask>) -> Result<StatementBranch<'static>> {
     left,
     right
   )]])
+}
+
+fn ipv6_fragment_stmts(ops: &Ops<Bitmask>) -> Result<StatementBranch<'static>> {
+  use stmt::Operator::{EQ, NEQ};
+
+  // RFC 8956 Section 3.6. An atomic fragment (offset 0, M=0) and a
+  // packet without a Fragment header both have all fragment bits clear.
+  let plain = ops.op(0);
+  let first = ops.op(Op::FIRST_FRAG);
+  let middle = ops.op(Op::IS_FRAG);
+  let last = ops.op(Op::IS_FRAG | Op::LAST_FRAG);
+  if !plain && !first && !middle && !last {
+    return Err(Error::MatchNothing);
+  } else if plain && first && middle && last {
+    return Ok(StatementBranch::new());
+  }
+
+  let mut branch = StatementBranch::new();
+  if plain {
+    let frag = expr::Expression::Named(expr::NamedExpression::Exthdr(expr::Exthdr::default()));
+    branch.push(smallvec_inline![make_match(EQ, frag, expr::Expression::Boolean(false))]);
+  }
+  // For each offset class only test M if it changes the result.
+  for (offset_op, m_clear, m_set) in [(EQ, plain, first), (NEQ, last, middle)] {
+    if !m_clear && !m_set {
+      continue;
+    }
+    let mut block = StatementBlock::new();
+    block.push(make_match(offset_op, make_exthdr("frag", "frag-off", 0), Number(0)));
+    if m_clear != m_set {
+      block.push(make_match(
+        EQ,
+        make_exthdr("frag", "more-fragments", 0),
+        Number(m_set.into()),
+      ));
+    }
+    branch.push(block);
+  }
+  Ok(branch)
 }
 
 #[derive(Debug, PartialEq)]
@@ -899,6 +908,31 @@ mod tests {
     ));
     let always = Op::not_any(Op::FIRST_FRAG).or(Op::not_any(Op::IS_FRAG));
     assert!(ipv4_fragment_stmts(&always).unwrap().is_empty());
+  }
+
+  #[test]
+  fn test_ipv6_fragment_constant_conditions() {
+    for other in [Op::IS_FRAG, Op::LAST_FRAG] {
+      let impossible = Op::all(Op::FIRST_FRAG | other);
+      assert!(matches!(
+        ipv6_fragment_stmts(&impossible.into()),
+        Err(Error::MatchNothing)
+      ));
+    }
+    let always = Op::not_any(Op::FIRST_FRAG).or(Op::not_any(Op::IS_FRAG));
+    assert!(ipv6_fragment_stmts(&always).unwrap().is_empty());
+  }
+
+  #[test]
+  fn test_ipv6_middle_fragment() -> anyhow::Result<()> {
+    let middle = Component::Fragment(Op::any(Op::IS_FRAG).and(Op::not_any(Op::LAST_FRAG)));
+    let rules = middle.to_nft_stmts(Afi::Ipv6, Transport::Unknown)?;
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].as_slice(), [
+      make_match(stmt::Operator::NEQ, make_exthdr("frag", "frag-off", 0), Number(0)),
+      make_match(stmt::Operator::EQ, make_exthdr("frag", "more-fragments", 0), Number(1)),
+    ]);
+    Ok(())
   }
 
   fn action_rules(actions: &[TrafficFilterAction]) -> (StatementBranch<'static>, Option<ForwardingTargets>) {
