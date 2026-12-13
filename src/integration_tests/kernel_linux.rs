@@ -484,14 +484,8 @@ async fn test_hooked_prerouting() -> anyhow::Result<()> {
   Ok(())
 }
 
-#[apply(test_local!)]
-async fn test_ipv4_fragment_matching() -> anyhow::Result<()> {
-  use nix::errno::Errno;
-  use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn, sendto, socket};
-  use std::os::fd::AsRawFd;
-
-  let (mut kernel, _, name) = redirect_kernel(0xffff0110).await?;
-  let dst = Ipv4Addr::new(127, 0, 0, 77);
+async fn ipv4_output_kernel(table_id: u32, dst: Ipv4Addr) -> anyhow::Result<(Linux, String)> {
+  let (kernel, _, name) = redirect_kernel(table_id).await?;
   // Check each fragment before connection tracking can reassemble it.
   // A drop at the output hook returns EPERM to the sending socket.
   let status = tokio::process::Command::new("nft")
@@ -502,6 +496,29 @@ async fn test_ipv4_fragment_matching() -> anyhow::Result<()> {
     .status()
     .await?;
   assert!(status.success());
+  Ok((kernel, name))
+}
+
+async fn close_output_kernel(kernel: Linux, name: &str) -> anyhow::Result<()> {
+  assert!(
+    tokio::process::Command::new("nft")
+      .arg(format!("delete chain ip {name} out"))
+      .status()
+      .await?
+      .success()
+  );
+  kernel.terminate().await;
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_ipv4_fragment_matching() -> anyhow::Result<()> {
+  use nix::errno::Errno;
+  use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn, sendto, socket};
+  use std::os::fd::AsRawFd;
+
+  let dst = Ipv4Addr::new(127, 0, 0, 77);
+  let (mut kernel, name) = ipv4_output_kernel(0xffff0110, dst).await?;
   let sock = socket(AddressFamily::Inet, SockType::Raw, SockFlag::empty(), SockProtocol::Raw)?;
   let addr = SockaddrIn::from(std::net::SocketAddrV4::new(dst, 0));
   let mut packet = [0u8; 28]; // IPv4 header and eight bytes of payload
@@ -533,15 +550,48 @@ async fn test_ipv4_fragment_matching() -> anyhow::Result<()> {
     }
     kernel.remove(&id).await;
   }
-  assert!(
-    tokio::process::Command::new("nft")
-      .arg(format!("delete chain ip {name} out"))
-      .status()
-      .await?
-      .success()
-  );
-  kernel.terminate().await;
-  Ok(())
+  close_output_kernel(kernel, &name).await
+}
+
+#[apply(test_local!)]
+async fn test_ports_only_match_tcp_and_udp() -> anyhow::Result<()> {
+  use nix::errno::Errno;
+  use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn, sendto, socket};
+  use std::os::fd::AsRawFd;
+
+  let dst = Ipv4Addr::new(127, 0, 0, 78);
+  let (mut kernel, name) = ipv4_output_kernel(0xffff0120, dst).await?;
+  let sock = socket(AddressFamily::Inet, SockType::Raw, SockFlag::empty(), SockProtocol::Raw)?;
+  let addr = SockaddrIn::from(std::net::SocketAddrV4::new(dst, 0));
+  let mut packet = [0u8; 40];
+  packet[0] = 0x45;
+  packet[8] = 64;
+  packet[16..20].copy_from_slice(&dst.octets());
+  // ICMP echo request type/code and checksum occupy the same bytes as
+  // TCP/UDP source port 2048 and destination port 63487.
+  packet[20..24].copy_from_slice(&[8, 0, 0xf7, 0xff]);
+  let drop = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);
+  for component in [
+    Component::SrcPort(Op::eq(2048).into()),
+    Component::DstPort(Op::eq(63487).into()),
+    Component::Port(Op::eq(2048).into()),
+    Component::Port(Op::eq(63487).into()),
+  ] {
+    let spec = Flowspec::new_v4().with(component)?;
+    let id = kernel.apply(&spec, None, &drop).await?;
+    for protocol in [1, 6, 17, 132] {
+      packet[9] = protocol;
+      let result = sendto(sock.as_raw_fd(), &packet, &addr, MsgFlags::empty());
+      let expected = if matches!(protocol, 6 | 17) {
+        Err(Errno::EPERM)
+      } else {
+        Ok(packet.len())
+      };
+      assert_eq!(result, expected, "{spec}, protocol {protocol}");
+    }
+    kernel.remove(&id).await;
+  }
+  close_output_kernel(kernel, &name).await
 }
 
 #[apply(test_local!)]

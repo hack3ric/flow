@@ -178,20 +178,45 @@ impl Flowspec {
     use ComponentKind as CK;
 
     let set = self.component_set();
-    let tcp = set.contains(&CK::TcpFlags);
+    let tcp_flags = set.contains(&CK::TcpFlags);
     let icmp = set.contains(&CK::IcmpType) || set.contains(&CK::IcmpCode);
-    let transport = match (tcp, icmp) {
+    let ports = set.contains(&CK::Port) || set.contains(&CK::DstPort) || set.contains(&CK::SrcPort);
+    let transport = match (tcp_flags, icmp) {
       (false, false) => Transport::Unknown,
-      (false, true) => Transport::Icmp,
+      (false, true) if !ports => Transport::Icmp,
       (true, false) => Transport::Tcp,
       _ => return Err(Error::MatchNothing),
     };
 
+    // Generic th fields can read any transport header. RFC 8955 Section
+    // 4.2.2.4 restricts all port components to TCP or UDP, even when the
+    // port range itself matches every value.
+    let port_protocol = if ports {
+      let protocol = set.get(&CK::Protocol).map(|c| &c.0);
+      let allowed = [6, 17]
+        .into_iter()
+        .filter(|&code| !tcp_flags || code == 6)
+        .filter(|&code| match protocol {
+          Some(Component::Protocol(ops)) => ops.op(code),
+          _ => true,
+        })
+        .map(|code| code..=code)
+        .collect();
+      let guard = make_match(
+        stmt::Operator::EQ,
+        make_meta(expr::MetaKey::L4proto),
+        ranges_to_expr(allowed, 0xff)?,
+      );
+      Some(smallvec_inline![smallvec_inline![guard]])
+    } else {
+      None
+    };
     let result = self
       .components()
+      .filter(move |c| !ports || !matches!(c, Component::Protocol(_)))
       .map(move |x| x.to_nft_stmts(self.afi(), transport))
       .filter(|x| x.is_err() || x.as_ref().is_ok_and(|y| !y.is_empty()));
-    Ok(result)
+    Ok(port_protocol.into_iter().map(Ok).chain(result))
   }
 }
 
@@ -201,11 +226,11 @@ impl Component {
     use Transport::*;
 
     let ip_ver = if afi == Afi::Ipv4 { "ip" } else { "ip6" };
-    let icmp = if afi == Afi::Ipv4 { "icmp" } else { "icmpv6" };
     let (th, tp_code) = match tp {
-      Tcp => (Ok("tcp"), Some(6)),
-      Icmp => (Err(Error::MatchNothing), Some(if afi == Afi::Ipv4 { 1 } else { 58 })),
-      Unknown => (Ok("th"), None),
+      Tcp => ("tcp", Some(6)),
+      Icmp if afi == Afi::Ipv4 => ("icmp", Some(1)),
+      Icmp => ("icmpv6", Some(58)),
+      Unknown => ("th", None),
     };
     let result: StatementBranch = match self {
       &DstPrefix(prefix, 0) => prefix_stmt("daddr", prefix).into_iter().map(|x| smallvec_inline![x]).collect(),
@@ -219,7 +244,6 @@ impl Component {
       },
 
       Port(ops) => {
-        let th = th?;
         let Some(ports) = range_expr(ops, 0xffff)? else {
           return Ok(StatementBranch::new());
         };
@@ -234,10 +258,10 @@ impl Component {
           ],
         ]
       }
-      DstPort(ops) => range_stmt_branch(make_payload_field(th?, "dport"), ops, 0xffff)?,
-      SrcPort(ops) => range_stmt_branch(make_payload_field(th?, "sport"), ops, 0xffff)?,
-      IcmpType(ops) if tp == Icmp => range_stmt_branch(make_payload_field(icmp, "type"), ops, 0xff)?,
-      IcmpCode(ops) if tp == Icmp => range_stmt_branch(make_payload_field(icmp, "code"), ops, 0xff)?,
+      DstPort(ops) => range_stmt_branch(make_payload_field(th, "dport"), ops, 0xffff)?,
+      SrcPort(ops) => range_stmt_branch(make_payload_field(th, "sport"), ops, 0xffff)?,
+      IcmpType(ops) if tp == Icmp => range_stmt_branch(make_payload_field(th, "type"), ops, 0xff)?,
+      IcmpCode(ops) if tp == Icmp => range_stmt_branch(make_payload_field(th, "code"), ops, 0xff)?,
       IcmpType(_) | IcmpCode(_) => return Err(Error::MatchNothing),
       TcpFlags(ops) => {
         let tt = ops.to_truth_table();
@@ -813,6 +837,38 @@ mod tests {
   use super::*;
   use TrafficFilterAction::*;
   use test_case::test_case;
+
+  #[test_case(None, &[6, 17]; "all protocols")]
+  #[test_case(Some(Component::Protocol(Op::lt(10).into())), &[6]; "TCP only")]
+  #[test_case(Some(Component::Protocol(Op::eq(17).or(Op::eq(58)))), &[17]; "UDP or ICMPv6")]
+  #[test_case(Some(Component::TcpFlags(Op::all(0).into())), &[6]; "unrestricted TCP flags")]
+  fn test_port_protocol(component: Option<Component>, expected: &[u64]) -> anyhow::Result<()> {
+    // Full port ranges simplify away, but the protocol restriction must remain.
+    let mut spec = Flowspec::new_v6()
+      .with(Component::Port(Op::ge(0).into()))?
+      .with(Component::DstPort(Op::ge(0).into()))?
+      .with(Component::SrcPort(Op::ge(0).into()))?;
+    if let Some(component) = component {
+      spec.insert(component)?;
+    }
+    let branches = spec.to_nft_stmts()?.collect::<Result<Vec<_>>>()?;
+    let protocols = ranges_to_expr(expected.iter().map(|&p| p..=p).collect(), 0xff)?;
+    let guard = make_match(stmt::Operator::EQ, make_meta(expr::MetaKey::L4proto), protocols);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].len(), 1);
+    assert_eq!(branches[0][0].as_slice(), [guard]);
+    Ok(())
+  }
+
+  #[test_case(Component::Protocol(Op::eq(132).into()); "SCTP")]
+  #[test_case(Component::IcmpType(Op::eq(8).into()); "ICMP type")]
+  fn test_incompatible_port_protocol(component: Component) -> anyhow::Result<()> {
+    let spec = Flowspec::new_v4()
+      .with(component)?
+      .with(Component::DstPort(Op::eq(80).into()))?;
+    assert!(matches!(spec.to_nft_stmts(), Err(Error::MatchNothing)));
+    Ok(())
+  }
 
   #[test_case(Op::any(Op::DONT_FRAG), &[(0x4000, 0x7fff)]; "DF")]
   #[test_case(Op::not_any(Op::DONT_FRAG), &[(0, 0x3fff)]; "no DF")]
