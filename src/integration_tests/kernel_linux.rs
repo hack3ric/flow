@@ -513,6 +513,33 @@ async fn close_output_kernel(kernel: Linux, afi: Afi, name: &str) -> anyhow::Res
 }
 
 #[apply(test_local!)]
+async fn test_shutdown_with_external_jump() -> anyhow::Result<()> {
+  use crate::bgp::nlri::Nlri;
+  use crate::bgp::route::Routes;
+  use crate::kernel::KernelAdapter;
+
+  let (kernel, name) = output_kernel(0xffff0150, Ipv4, "ip daddr 127.0.0.80").await?;
+  let original = table_rules(Ipv4, &name).await?;
+  let mut routes = Routes::new(KernelAdapter::Linux(kernel));
+  let spec = Flowspec::new_v4().with(Component::DstPort(Op::eq(1234).into()))?;
+  let nlri = Nlri::new_flow(Ipv4, smallvec::smallvec![spec])?;
+  let info = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);
+  routes.commit(nlri, Rc::new(info)).await;
+  assert_eq!(table_rules(Ipv4, &name).await?[&name][0].expr.last(), Some(&DROP));
+
+  // The external jump keeps the chain alive, but Flow's drop rule must go.
+  routes.terminate().await;
+  let remaining = table_rules(Ipv4, &name).await?;
+  let status = tokio::process::Command::new("nft")
+    .arg(format!("delete table ip {name}"))
+    .status()
+    .await?;
+  assert!(status.success());
+  assert_eq!(remaining, original);
+  Ok(())
+}
+
+#[apply(test_local!)]
 async fn test_ipv4_fragment_matching() -> anyhow::Result<()> {
   use nix::errno::Errno;
   use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn, sendto, socket};

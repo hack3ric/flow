@@ -155,6 +155,7 @@ impl Routes {
   }
 
   pub async fn terminate(&mut self) {
+    self.withdraw_all().await;
     let mut kernel = KernelAdapter::Noop;
     std::mem::swap(&mut kernel, &mut self.kernel);
     kernel.terminate().await;
