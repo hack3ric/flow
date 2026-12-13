@@ -191,7 +191,8 @@ impl Flowspec {
     };
 
     // Preserve the implied protocol even when a transport field matches every
-    // value (RFC 8955 Sections 4.2.2.4 to 4.2.2.9, RFC 8956 Sections 3.4 and 3.5).
+    // value (RFC 8955 Sections 4.2.2.4 to 4.2.2.9, RFC 8956 Sections 3.4 and
+    // 3.5).
     let protocol_guard = if !protocols.is_empty() {
       let protocol = set.get(&CK::Protocol).map(|c| &c.0);
       let allowed = protocols

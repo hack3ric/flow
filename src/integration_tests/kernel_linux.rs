@@ -30,6 +30,7 @@ use rand::Rng;
 use rand::distr::Alphanumeric;
 use rtnetlink::Error::NetlinkError;
 use rtnetlink::packet_route::route::{RouteAttribute, RouteHeader, RouteScope, RouteType, RouteVia};
+use rtnetlink::packet_route::rule::RuleAttribute;
 use rtnetlink::{IpVersion, LinkMessageBuilder, LinkUnspec, RouteMessageBuilder};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -1464,6 +1465,29 @@ async fn test_ipv4_redirect_via_ipv6_gateway() -> anyhow::Result<()> {
   let chain = action_chain(&rules[&name][0].expr);
   assert_eq!(*rules[chain][0].expr, redirect_rule(table_id));
 
+  // The policy rule belongs to the packet family, even when the target is IPv6.
+  process_until(&mut kernel, KernelEvent::Rescan).await?;
+  let rule = make_ip_rule_mark(IpVersion::V4, 100, table_id, table_id);
+  handle.rule().del(rule.clone()).execute().await?;
+
+  // Simulate a conflicting writer between the rule dump and the add.
+  let mut add = handle.rule().add().v4();
+  *add.message_mut() = rule.clone();
+  let mut add = add.destination_prefix("10.0.0.0".parse()?, 8);
+  let restricted = add.message_mut().clone();
+  add.execute().await?;
+  assert!(matches!(
+    kernel.restore_missing_rule(IpVersion::V4, table_id).await,
+    Err(KernelError::RtNetlink(NetlinkError(e))) if e.raw_code() == -libc::EEXIST
+  ));
+  handle.rule().del(restricted).execute().await?;
+  process_until(&mut kernel, KernelEvent::RuleChanged(IpPrefix::V4_ALL)).await?;
+  assert!(get_ip_rule(&handle, IpVersion::V4).await?.contains(&rule));
+  // A concurrent restoration of the unrestricted rule is harmless.
+  kernel.restore_missing_rule(IpVersion::V4, table_id).await?;
+  assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
+  assert_eq!(table_rules(Ipv4, &name).await?, rules);
+
   kernel.terminate().await;
   remove_link(&handle, link).await?;
   Ok(())
@@ -1566,16 +1590,69 @@ async fn test_failed_route_preserves_table_reuse() -> anyhow::Result<()> {
   check_redirect(&name, &parent[1], "2001:db8:2::/48", Some(table_id), DROP).await?;
   let after_retry = get_ip_route(&handle, IpVersion::V6, table_id).await?;
 
+  // A scan must repair a missed policy deletion once for the shared table.
+  // A rule with a different priority belongs to someone else.
+  let rule = make_ip_rule_mark(IpVersion::V6, 100, table_id, table_id);
+  let other = make_ip_rule_mark(IpVersion::V6, 101, table_id, table_id);
+  let mut add = handle.rule().add().v6();
+  *add.message_mut() = other.clone();
+  add.execute().await?;
+  handle.rule().del(rule.clone()).execute().await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  let rules = get_ip_rule(&handle, IpVersion::V6).await?;
+  assert_eq!(rules.iter().filter(|&r| r == &rule).count(), 1);
+  assert_eq!(get_ip_route(&handle, IpVersion::V6, table_id).await?, after_retry);
+
   kernel.remove(&first_id).await;
   kernel.remove(&second_id).await;
   kernel.terminate().await;
   remove_link(&handle, link).await?;
   assert_eq!(after_failure.len(), 1);
   assert_eq!(after_retry.len(), 2);
+  assert!(get_ip_rule(&handle, IpVersion::V6).await?.contains(&other));
+  handle.rule().del(other).execute().await?;
   for family in [IpVersion::V4, IpVersion::V6] {
     let rule = make_ip_rule_mark(family.clone(), 100, table_id, table_id);
     assert!(!get_ip_rule(&handle, family).await?.contains(&rule));
   }
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_policy_rule_interface_collision() -> anyhow::Result<()> {
+  let table_id = 0xffff0190;
+  let (mut kernel, handle, _) = redirect_kernel(table_id).await?;
+  let link = create_dummy_link(&handle, "fd23::1/64".parse()?).await?;
+  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:23::/48".parse()?, 0))?;
+  let info = redirect_to("fd23::2".parse()?);
+  let id = kernel.apply(&spec, None, &info).await?;
+
+  let rule = make_ip_rule_mark(IpVersion::V6, 100, table_id, table_id);
+  handle.rule().del(rule.clone()).execute().await?;
+  let mut restricted = rule.clone();
+  restricted.attributes.insert(0, RuleAttribute::Iifname("lo".into()));
+  let mut add = handle.rule().add().v6();
+  *add.message_mut() = restricted.clone();
+  add.execute().await?;
+  assert!(matches!(
+    kernel.process(KernelEvent::Rescan).await,
+    Err(KernelError::PolicyRuleConflict(table)) if table == table_id
+  ));
+  kernel.remove(&id).await;
+  let rules = get_ip_rule(&handle, IpVersion::V6).await?;
+  assert!(!rules.contains(&rule));
+  assert!(rules.contains(&restricted));
+
+  // Reallocation must wait for the same conflict to clear.
+  let id = kernel.apply(&spec, None, &info).await?;
+  assert!(!get_ip_rule(&handle, IpVersion::V6).await?.contains(&rule));
+  handle.rule().del(restricted).execute().await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  assert!(get_ip_rule(&handle, IpVersion::V6).await?.contains(&rule));
+  kernel.remove(&id).await;
+  kernel.terminate().await;
+  remove_link(&handle, link).await?;
   Ok(())
 }
 

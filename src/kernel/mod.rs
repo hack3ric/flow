@@ -162,6 +162,10 @@ pub enum Error {
   #[error(transparent)]
   RtNetlinkSocket(#[from] std::io::Error),
 
+  #[cfg(rtnetlink_supported)]
+  #[error("conflicting policy rule for table {0}")]
+  PolicyRuleConflict(u32),
+
   #[error("nft did not return the installed rule handle")]
   MissingRuleHandle,
 

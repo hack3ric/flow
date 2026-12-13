@@ -165,6 +165,11 @@ impl Linux {
     self.rtnl.as_mut().unwrap().invalid_oif_once = true;
   }
 
+  #[cfg(test)]
+  pub(crate) async fn restore_missing_rule(&self, version: rtnetlink::IpVersion, table: u32) -> Result<()> {
+    self.rtnl.as_ref().unwrap().restore_missing_rule(version, table).await
+  }
+
   pub async fn new(args: KernelArgs) -> Result<Self> {
     let KernelArgs { table, chain, hooked, hook_priority, rtnl } = args;
     let (nft4, nft6) = Nftables::new_pair(table, chain, hooked, hook_priority).await?;
@@ -309,7 +314,7 @@ impl Kernel for Linux {
     }
     self.connect_rtnl()?;
     let rtnl = self.rtnl.as_mut().unwrap();
-    let mut first_error = None;
+    let mut first_error = rtnl.restore_rules(event).await.err();
     for (id, state) in &mut self.forwarding {
       if let Err(error) = state.refresh(rtnl, event).await {
         if first_error.is_none() {
