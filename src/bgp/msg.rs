@@ -552,6 +552,7 @@ impl UpdateMessage<'static> {
               result.route_info.atomic_aggregate = true;
             } else {
               warn!("ATOMIC_AGGREGATE length is not zero, ignoring");
+              discard(take(&mut pattrs_reader, len.into())).await?;
             }
           }
 
@@ -1181,9 +1182,12 @@ mod tests {
     Ok(())
   }
 
+  #[test_case(&[0x40, 6, 1, 0]; "ATOMIC_AGGREGATE")]
+  #[test_case(&[0xc0, 7, 6, 0xfd, 0xe8, 192, 0, 2, 1]; "AGGREGATOR")]
   #[tokio::test]
-  async fn discard_wrong_length_aggregator() -> anyhow::Result<()> {
-    let msg = read_flow_update(&[0xc0, 7, 6, 0xfd, 0xe8, 192, 0, 2, 1]).await?;
+  async fn discard_wrong_length_aggregation_attribute(attrs: &[u8]) -> anyhow::Result<()> {
+    let msg = read_flow_update(attrs).await?;
+    assert!(!msg.route_info.atomic_aggregate);
     assert_eq!(msg.route_info.aggregator, None);
     assert_eq!(msg.route_info.local_pref, Some(100));
     assert!(msg.nlri.is_some());
