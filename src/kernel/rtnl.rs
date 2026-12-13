@@ -230,9 +230,10 @@ impl RtNetlink {
     let mut first_error = None;
     for i in (0..entry.targets.len()).rev() {
       let target = entry.targets[i];
-      let result = match self.get_route(entry.prefix.afi(), target).await {
+      let result = match self.lookup_target(target).await {
         Ok(None) => continue,
-        Ok(Some(attrs)) => {
+        Ok(Some(rt)) => {
+          let attrs = Self::redirect_attrs(rt, entry.prefix.afi(), target);
           // On activation, reinstall even if a deletion event is still queued.
           entry.needs_install |= activating;
           self.update(entry, Some(attrs)).await
@@ -276,7 +277,7 @@ impl RtNetlink {
   }
 
   // Resolve a single next hop with the equivalent of `ip route get`.
-  async fn get_route(&self, prefix_afi: Afi, ip: IpAddr) -> Result<Option<Vec<RouteAttribute>>> {
+  pub async fn lookup_target(&self, ip: IpAddr) -> Result<Option<RouteMessage>> {
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
     {
       return Ok(None);
@@ -285,18 +286,19 @@ impl RtNetlink {
       .destination_prefix(ip, if ip.is_ipv4() { 32 } else { 128 })
       .expect("destination prefix should be valid")
       .build();
-    let rt = match self.handle.route().get(msg).execute().next().await {
-      None => return Ok(None),
-      Some(Ok(rt)) if rt.header.kind == RouteType::Unicast => rt,
-      Some(Ok(_)) => return Ok(None),
+    match self.handle.route().get(msg).execute().next().await {
+      Some(Ok(rt)) if rt.header.kind == RouteType::Unicast => Ok(Some(rt)),
+      None | Some(Ok(_)) => Ok(None),
       // Only during a destination lookup, blackhole and prohibit routes
       // return EINVAL and EACCES respectively. Installation errors propagate.
       Some(Err(NetlinkError(e))) if matches!(-e.raw_code(), ENETUNREACH | EHOSTUNREACH | EINVAL | EACCES) => {
-        return Ok(None);
+        Ok(None)
       }
-      Some(Err(error)) => return Err(error.into()),
-    };
+      Some(Err(error)) => Err(error.into()),
+    }
+  }
 
+  fn redirect_attrs(rt: RouteMessage, prefix_afi: Afi, ip: IpAddr) -> Vec<RouteAttribute> {
     let mut has_gateway = false;
     let mut attrs = rt
       .attributes
@@ -317,7 +319,7 @@ impl RtNetlink {
         attrs.push(RouteAttribute::Gateway(ip.into()));
       }
     }
-    Ok(Some(attrs))
+    attrs
   }
 
   pub async fn terminate(self) {
