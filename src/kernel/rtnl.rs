@@ -217,42 +217,58 @@ impl<K: Kernel> RtNetlink<K> {
         _ = self.timer.tick() => return KernelEvent::Rescan,
         Some((msg, _)) = self.msgs.next() => {
           let InnerMessage(msg) = msg.payload else { continue };
-          let prefix = match msg {
-            NewRoute(msg) | DelRoute(msg) => route_msg_dst_prefix(msg),
-            NewRule(msg) | DelRule(msg) => af_to_wildcard(msg.header.family),
+          let event = match msg {
+            NewRoute(msg) => KernelEvent::RouteChanged(route_msg_dst_prefix(msg)),
+            DelRoute(msg) => {
+              let table_id = msg.attributes.iter().find_map(|attr| match attr {
+                RouteAttribute::Table(id) => Some(*id),
+                _ => None,
+              }).unwrap_or(u32::from(msg.header.table));
+              KernelEvent::RouteDeleted { table_id, prefix: route_msg_dst_prefix(msg) }
+            }
+            NewRule(msg) | DelRule(msg) => KernelEvent::RouteChanged(af_to_wildcard(msg.header.family)),
             _ => continue,
           };
-          trace!("rtnetlink: routes for {prefix:?} changed");
-          return KernelEvent::RouteChanged(prefix);
+          trace!("rtnetlink: {event:?}");
+          return event;
         }
       }
     }
   }
 
-  pub fn affected(&self, event: KernelEvent) -> Vec<K::Handle>
+  pub fn affected(&mut self, event: KernelEvent) -> Vec<K::Handle>
   where
     K::Handle: Clone,
   {
     self
       .routes
-      .iter()
-      .filter(|(_, entry)| match event {
-        KernelEvent::RouteChanged(prefix) => prefix.contains(entry.next_hop),
-        KernelEvent::Rescan => true,
+      .iter_mut()
+      .filter_map(|(id, entry)| {
+        let affected = match event {
+          // The managed destination need not contain the redirect's next hop.
+          KernelEvent::RouteDeleted { table_id, prefix } if table_id == entry.table_id && prefix == entry.prefix => {
+            entry.needs_install = true;
+            true
+          }
+          KernelEvent::RouteChanged(prefix) | KernelEvent::RouteDeleted { prefix, .. } => {
+            prefix.contains(entry.next_hop)
+          }
+          KernelEvent::Rescan => true,
+        };
+        affected.then(|| id.clone())
       })
-      .map(|(id, _)| id.clone())
       .collect()
   }
 
   /// Leave an unreachable route in place until the caller has disabled marking.
-  pub async fn refresh_forwarding(&mut self, id: &K::Handle) -> Result<Option<u32>> {
+  pub async fn refresh_forwarding(&mut self, id: &K::Handle, activating: bool) -> Result<Option<u32>> {
     let entry = &self.routes[id];
     let lookup = self.get_route(entry.prefix.afi(), entry.next_hop).await;
-    // Linux may have removed the old route. Once the lookup changes or fails,
-    // only a successful install can make the cached attributes reliable again.
+    // A previous mark insertion may have failed after installing the route.
+    // On activation, reinstall even if a deletion notification is still queued.
     let entry = self.routes.get_mut(id).unwrap();
     entry.needs_install |= match &lookup {
-      Ok(attrs) => entry.attrs != *attrs,
+      Ok(attrs) => (activating && attrs.is_some()) || entry.attrs != *attrs,
       Err(_) => true,
     };
     match lookup? {

@@ -26,7 +26,7 @@ use nftables::stmt::Statement;
 use rand::Rng;
 use rand::distr::Alphanumeric;
 use rtnetlink::Error::NetlinkError;
-use rtnetlink::packet_route::route::{RouteAttribute, RouteType};
+use rtnetlink::packet_route::route::{RouteAttribute, RouteHeader, RouteType};
 use rtnetlink::{IpVersion, RouteMessageBuilder};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -435,15 +435,65 @@ async fn table_rules(name: &str) -> anyhow::Result<BTreeMap<String, Vec<Rule<'st
   Ok(chains)
 }
 
-async fn process_route_change(kernel: &mut Linux, target: IpAddr) -> anyhow::Result<()> {
+async fn process_until(kernel: &mut Linux, expected: KernelEvent) -> anyhow::Result<()> {
   let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
   loop {
     let event = tokio::time::timeout_at(deadline, kernel.next_event()).await?;
     kernel.process(event).await?;
-    if matches!(event, KernelEvent::RouteChanged(prefix) if prefix == IpPrefix::from(target)) {
+    if event == expected {
       return Ok(());
     }
   }
+}
+
+#[apply(test_local!)]
+async fn test_redirect_activation_retry() -> anyhow::Result<()> {
+  let table_id = 0xffff0060;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
+  let prefix: IpPrefix = "2001:db8:7::/48".parse()?;
+  let spec = Flowspec::new_v6().with(Component::DstPrefix(prefix, 0))?;
+  kernel.apply(&spec, None, &redirect_to("fd14::2".parse()?)).await?;
+  let initial = table_rules(&name).await?;
+  let chain = action_chain(&initial[&name][0].expr);
+
+  // Hide the action chain so marking fails after the forwarding route succeeds.
+  let link = create_dummy_link(&handle, "fd14::1/64".parse()?).await?;
+  let rename = async |from: &str, to: &str| -> anyhow::Result<()> {
+    let status = tokio::process::Command::new("nft")
+      .args(["rename", "chain", "inet", &name, from, to])
+      .status()
+      .await?;
+    anyhow::ensure!(status.success());
+    Ok(())
+  };
+  rename(chain, "hidden").await?;
+  assert!(matches!(
+    kernel.process(KernelEvent::Rescan).await,
+    Err(KernelError::Nftables(_))
+  ));
+  rename("hidden", chain).await?;
+  assert_eq!(table_rules(&name).await?, initial);
+  let installed = get_ip_route(&handle, IpVersion::V6, table_id).await?;
+  assert_eq!(installed[0].header.kind, RouteType::Unicast);
+  let forwarding = RouteMessageBuilder::<IpAddr>::new()
+    .table_id(table_id)
+    .destination_prefix(prefix.prefix(), prefix.len())?
+    .build();
+  handle.route().del(forwarding).execute().await?;
+
+  // Retry before processing the deletion notification. The next hop is unchanged.
+  kernel.fail_next_route_install();
+  assert!(matches!(
+    kernel.process(KernelEvent::Rescan).await,
+    Err(KernelError::RtNetlink(NetlinkError(_)))
+  ));
+  assert_eq!(table_rules(&name).await?, initial);
+  kernel.process(KernelEvent::Rescan).await?;
+  assert_eq!(get_ip_route(&handle, IpVersion::V6, table_id).await?, installed);
+  assert_eq!(*table_rules(&name).await?[chain][0].expr, redirect_rule(table_id));
+  kernel.terminate().await;
+  remove_link(&handle, link).await?;
+  Ok(())
 }
 
 #[apply(test_local!)]
@@ -453,6 +503,7 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
   let link = create_dummy_link(&handle, "203.0.113.254/24".parse()?).await?;
   let target: Ipv4Addr = "198.51.100.7".parse()?;
+  let target_prefix = IpPrefix::from(IpAddr::V4(target));
   let spec = Flowspec::new_v4()
     .with(Component::DstPrefix("172.29.0.0/16".parse()?, 0))?
     .with(Component::Port(Op::eq(443).into()))?;
@@ -493,7 +544,8 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
     Err(KernelError::RtNetlink(NetlinkError(_)))
   ));
   assert_eq!(table_rules(&name).await?, initial);
-  process_route_change(&mut kernel, target.into()).await?;
+
+  process_until(&mut kernel, KernelEvent::RouteChanged(target_prefix)).await?;
   let installed = get_ip_route(&handle, IpVersion::V4, table_id).await?;
   assert_eq!(installed[0].header.kind, RouteType::Unicast);
   let active = table_rules(&name).await?;
@@ -504,18 +556,25 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   // Changing only the gateway must leave every nftables handle intact.
   let gw = "203.0.113.2".parse::<Ipv4Addr>()?;
   handle.route().add(route(gw)).replace().execute().await?;
-  process_route_change(&mut kernel, target.into()).await?;
+  process_until(&mut kernel, KernelEvent::RouteChanged(target_prefix)).await?;
   kernel.process(KernelEvent::Rescan).await?;
   assert_eq!(table_rules(&name).await?, active);
   let routes = get_ip_route(&handle, IpVersion::V4, table_id).await?;
   assert!(routes[0].attributes.contains(&RouteAttribute::Gateway(gw.into())));
 
-  // If the gateway changes back after a failed update, the cached attributes
-  // match again, but the forwarding route may no longer exist.
+  // A deleted forwarding route must be repaired even if the next hop is unchanged.
   let forwarding = RouteMessageBuilder::<Ipv4Addr>::new()
     .table_id(table_id)
     .destination_prefix("172.29.0.0".parse()?, 16)
     .build();
+  handle.route().del(forwarding.clone()).execute().await?;
+  let deleted = KernelEvent::RouteDeleted { table_id, prefix: spec.dst_prefix() };
+  process_until(&mut kernel, deleted).await?;
+  assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
+  assert_eq!(table_rules(&name).await?, active);
+
+  // If the gateway changes back after a failed update, the cached attributes
+  // match again, but the forwarding route may no longer exist.
   handle.route().del(forwarding).execute().await?;
   handle.route().add(route("203.0.113.1".parse()?)).replace().execute().await?;
   kernel.fail_next_route_install();
@@ -527,7 +586,8 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   assert_eq!(*table_rules(&name).await?[chain][0].expr, redirect_rule(table_id));
 
   handle.route().del(route(gw)).execute().await?;
-  process_route_change(&mut kernel, target.into()).await?;
+  let deleted = KernelEvent::RouteDeleted { table_id: RouteHeader::RT_TABLE_MAIN.into(), prefix: target_prefix };
+  process_until(&mut kernel, deleted).await?;
   assert_eq!(table_rules(&name).await?, initial);
   assert_eq!(
     get_ip_route(&handle, IpVersion::V4, table_id).await?[0].header.kind,

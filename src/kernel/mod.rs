@@ -19,9 +19,10 @@ use std::future::{Future, pending, ready};
 use strum::Display;
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelEvent {
   RouteChanged(IpPrefix),
+  RouteDeleted { table_id: u32, prefix: IpPrefix },
   Rescan,
 }
 

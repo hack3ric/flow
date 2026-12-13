@@ -35,7 +35,7 @@ struct Redirect {
 impl Redirect {
   async fn refresh(&mut self, rtnl: &mut RtNetlink<Linux>, id: &BTreeSet<u32>) -> Result<()> {
     // Only issue a mark while its forwarding route is installed.
-    match rtnl.refresh_forwarding(id).await {
+    match rtnl.refresh_forwarding(id, self.rule.is_none()).await {
       Ok(Some(table)) => self.enable(table).await,
       Ok(None) => {
         self.disable().await?;
