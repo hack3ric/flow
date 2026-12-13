@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::pending;
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
@@ -28,7 +29,7 @@ pub struct Linux {
   retry_at: Option<Instant>,
   rtnl_args: RtNetlinkArgs,
   #[serde(skip)]
-  redirects: BTreeMap<LinuxHandle, Redirect>,
+  forwarding: BTreeMap<LinuxHandle, ForwardingState>,
 }
 
 // nftables assigns handles within a table, so the two families can share IDs.
@@ -38,41 +39,84 @@ pub struct LinuxHandle {
   pub(crate) rules: BTreeSet<u32>,
 }
 
-#[derive(Debug)]
-struct Redirect {
-  route: RouteEntry,
-  chain: Nftables,
-  sample: bool,
-  rule: Option<u32>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forwarding {
+  Redirect(u32),
+  Copy(IpAddr),
 }
 
-impl Redirect {
-  async fn refresh(&mut self, rtnl: &mut RtNetlink) -> Result<()> {
-    // Only issue a mark while its forwarding route is installed.
-    match rtnl.refresh_forwarding(&mut self.route, self.rule.is_none()).await {
-      Ok(Some(table)) => self.enable(table).await,
-      Ok(None) => {
-        self.disable().await?;
-        rtnl.install_throw(&mut self.route).await
-      }
-      Err(error) => {
-        grace(self.disable().await, "failed to disable stale redirect");
-        Err(error)
-      }
+#[derive(Debug, Clone, Copy)]
+struct ActiveForwarding {
+  action: Forwarding,
+  rule: u32,
+}
+
+#[derive(Debug)]
+struct ForwardingState {
+  route: Option<RouteEntry>,
+  copies: Vec<IpAddr>,
+  chain: Nftables,
+  sample: bool,
+  active: Option<ActiveForwarding>,
+}
+
+impl ForwardingState {
+  fn affected(&mut self, event: KernelEvent) -> bool {
+    if let Some(route) = &mut self.route {
+      return route.affected(event);
+    }
+    match event {
+      KernelEvent::RouteChanged(prefix)
+      | KernelEvent::RuleChanged(prefix)
+      | KernelEvent::RouteDeleted { prefix, .. } => self.copies.iter().any(|&ip| prefix.contains(ip)),
+      KernelEvent::Rescan => true,
     }
   }
 
-  async fn enable(&mut self, table: u32) -> Result<()> {
-    if self.rule.is_none() {
-      self.rule = Some(self.chain.enable_redirect(table, self.sample).await?);
+  async fn refresh(&mut self, rtnl: &mut RtNetlink) -> Result<()> {
+    if let Err(error) = self.update(rtnl).await {
+      grace(self.disable().await, "failed to disable stale forwarding");
+      return Err(error);
     }
     Ok(())
   }
 
+  async fn update(&mut self, rtnl: &mut RtNetlink) -> Result<()> {
+    let Some(route) = &mut self.route else {
+      for &ip in self.copies.iter().rev() {
+        if rtnl.lookup_target(ip).await?.is_some() {
+          return self.enable(Forwarding::Copy(ip)).await;
+        }
+      }
+      return self.disable().await;
+    };
+
+    // Only issue a mark while its forwarding route is installed.
+    match rtnl.refresh_forwarding(route, self.active.is_none()).await? {
+      Some(table) => self.enable(Forwarding::Redirect(table)).await,
+      None => {
+        self.disable().await?;
+        rtnl.install_throw(self.route.as_mut().unwrap()).await
+      }
+    }
+  }
+
+  async fn enable(&mut self, action: Forwarding) -> Result<()> {
+    if self.active.is_some_and(|current| current.action == action) {
+      return Ok(());
+    }
+    let rule = self
+      .chain
+      .set_forwarding(action, self.sample, self.active.map(|current| current.rule))
+      .await?;
+    self.active = Some(ActiveForwarding { action, rule });
+    Ok(())
+  }
+
   async fn disable(&mut self) -> Result<()> {
-    if let Some(rule) = self.rule {
-      self.chain.remove_rules([rule], None).await?;
-      self.rule = None;
+    if let Some(current) = self.active {
+      self.chain.remove_rules([current.rule], None).await?;
+      self.active = None;
     }
     Ok(())
   }
@@ -111,7 +155,7 @@ impl Linux {
       rtnl: None,
       retry_at: None,
       rtnl_args: rtnl,
-      redirects: BTreeMap::new(),
+      forwarding: BTreeMap::new(),
     })
   }
 }
@@ -130,17 +174,18 @@ impl Kernel for Linux {
     let before = before.filter(|h| h.afi == afi).and_then(|h| h.rules.first().copied());
     let mut batch = Batch::new();
     let (mut actions, target) = info.to_nft_stmts(afi);
-    let redirect = target.map(|target| {
+    let state = target.map(|target| {
       let chain = nft.action_chain(&mut batch);
       for block in actions.drain(..) {
         batch.add(chain.rule(block.into_vec(), None));
       }
       actions.push(chain.jump());
-      Redirect {
-        route: RouteEntry::new(spec.dst_prefix(), target.ips),
+      ForwardingState {
+        route: (!target.redirects.is_empty()).then(|| RouteEntry::new(spec.dst_prefix(), target.redirects)),
+        copies: target.copies,
         chain,
         sample: target.sample,
-        rule: None,
+        active: None,
       }
     });
 
@@ -171,38 +216,38 @@ impl Kernel for Linux {
     let handle = LinuxHandle { afi, rules: nft.install(batch).await? };
     if handle.rules.len() != total {
       grace(
-        nft.remove_rules(handle.rules, redirect.as_ref().map(|r| &r.chain)).await,
+        nft.remove_rules(handle.rules, state.as_ref().map(|r| &r.chain)).await,
         "failed to roll back nftables rules",
       );
       return Err(Error::MissingRuleHandle);
     }
 
-    if let Some(mut redirect) = redirect {
-      // The fallback is already live. Keep its handle even if the redirect
+    if let Some(mut state) = state {
+      // The fallback is already live. Keep its handle even if forwarding
       // cannot be activated until a route change or the next scan.
       let result = match self.connect_rtnl() {
-        Ok(()) => redirect.refresh(self.rtnl.as_mut().unwrap()).await,
+        Ok(()) => state.refresh(self.rtnl.as_mut().unwrap()).await,
         Err(error) => Err(error),
       };
       if let Err(error) = result {
-        log::warn!("failed to activate redirect for {spec}, keeping fallback actions: {error}");
+        log::warn!("failed to activate forwarding for {spec}, keeping fallback actions: {error}");
       }
-      self.redirects.insert(handle.clone(), redirect);
+      self.forwarding.insert(handle.clone(), state);
     }
     Ok(handle)
   }
 
   async fn remove(&mut self, handle: &Self::Handle) {
-    let redirect = self.redirects.remove(handle);
-    let chain = redirect.as_ref().map(|r| &r.chain);
+    let state = self.forwarding.remove(handle);
+    let chain = state.as_ref().map(|r| &r.chain);
     grace(
       self.nft(handle.afi).remove_rules(handle.rules.iter().copied(), chain).await,
       "failed to remove nftables rules",
     );
-    if let (Some(rtnl), Some(redirect)) = (&mut self.rtnl, redirect) {
-      rtnl.del(redirect.route).await;
+    if let (Some(rtnl), Some(route)) = (&mut self.rtnl, state.and_then(|s| s.route)) {
+      rtnl.del(route).await;
     }
-    if self.redirects.is_empty() {
+    if self.forwarding.is_empty() {
       self.rtnl = None;
       self.retry_at = None;
     }
@@ -222,21 +267,21 @@ impl Kernel for Linux {
   }
 
   async fn process(&mut self, event: KernelEvent) -> Result<()> {
-    if self.redirects.is_empty() {
+    if self.forwarding.is_empty() {
       return Ok(());
     }
     self.connect_rtnl()?;
     let rtnl = self.rtnl.as_mut().unwrap();
     let mut first_error = None;
-    for (id, redirect) in &mut self.redirects {
-      if !redirect.route.affected(event) {
+    for (id, state) in &mut self.forwarding {
+      if !state.affected(event) {
         continue;
       }
-      if let Err(error) = redirect.refresh(rtnl).await {
+      if let Err(error) = state.refresh(rtnl).await {
         if first_error.is_none() {
           first_error = Some(error);
         } else {
-          log::warn!("failed to refresh redirect {id:?}: {error}");
+          log::warn!("failed to refresh forwarding {id:?}: {error}");
         }
       }
     }
@@ -246,12 +291,12 @@ impl Kernel for Linux {
   async fn terminate(self) {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
-    for (id, redirect) in self.redirects {
+    for (id, state) in self.forwarding {
       let actions = match id.afi {
         Afi::Ipv4 => &mut v4,
         Afi::Ipv6 => &mut v6,
       };
-      actions.push((id.rules, redirect.chain));
+      actions.push((id.rules, state.chain));
     }
     self.nft4.terminate(v4.into_iter()).await;
     self.nft6.terminate(v6.into_iter()).await;

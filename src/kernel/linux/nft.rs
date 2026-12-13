@@ -1,3 +1,4 @@
+use super::Forwarding;
 use crate::bgp::flow::{Bitmask, BitmaskFlags, Component, ComponentKind, Flowspec, Numeric, NumericFlags, Op, Ops};
 use crate::bgp::route::{ExtCommunity, Ipv6ExtCommunity, RouteInfo, TrafficFilterAction};
 use crate::kernel::{Error, Result};
@@ -109,9 +110,13 @@ impl Nftables {
     )
   }
 
-  pub(super) async fn enable_redirect(&self, table_id: u32, sample: bool) -> Result<u32> {
+  pub(super) async fn set_forwarding(&self, action: Forwarding, sample: bool, previous: Option<u32>) -> Result<u32> {
     let mut batch = Batch::new();
-    batch.add_cmd(NfCmd::Insert(self.rule(redirect_stmts(table_id, sample), None)));
+    // Only the first rule changes. The fallback buckets keep their state.
+    if let Some(handle) = previous {
+      batch.delete(self.rule(Vec::new(), Some(handle)));
+    }
+    batch.add_cmd(NfCmd::Insert(self.rule(forwarding_stmts(action, sample), None)));
     self.install(batch).await?.pop_first().ok_or(Error::MissingRuleHandle)
   }
 
@@ -325,29 +330,39 @@ impl Component {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) struct RedirectTargets {
-  pub ips: Vec<IpAddr>,
+pub(super) struct ForwardingTargets {
+  pub redirects: Vec<IpAddr>,
+  pub copies: Vec<IpAddr>,
   pub sample: bool,
 }
 
-// draft-ietf-idr-flowspec-redirect-ip-16 Section 2.2.2: a redirect always
-// terminates, bypassing all fallback actions including rate and marking.
-fn redirect_stmts(table_id: u32, sample: bool) -> Vec<stmt::Statement<'static>> {
-  let mut block = Vec::new();
-  if sample {
-    block.push(stmt::Statement::Log(Some(stmt::Log::new(None))));
+// draft-ietf-idr-flowspec-redirect-ip-16 Section 2.2.2: only a redirect
+// terminates. After dup the original packet continues through the ordinary
+// actions.
+fn forwarding_stmts(action: Forwarding, sample: bool) -> Vec<stmt::Statement<'static>> {
+  match action {
+    Forwarding::Copy(ip) => vec![stmt::Statement::Dup(stmt::Dup {
+      addr: Str(ip.to_string().into()),
+      dev: None,
+    })],
+    Forwarding::Redirect(table) => {
+      let mut block = Vec::new();
+      if sample {
+        block.push(stmt::Statement::Log(Some(stmt::Log::new(None))));
+      }
+      block.push(mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table)));
+      block.push(ACCEPT);
+      block
+    }
   }
-  block.push(mangle_stmt(make_meta(expr::MetaKey::Mark), Number(table_id)));
-  block.push(ACCEPT);
-  block
 }
 
 impl RouteInfo<'_> {
-  pub(super) fn to_nft_stmts(&self, afi: Afi) -> (StatementBranch<'static>, Option<RedirectTargets>) {
+  pub(super) fn to_nft_stmts(&self, afi: Afi) -> (StatementBranch<'static>, Option<ForwardingTargets>) {
     use TrafficFilterAction::*;
 
-    let mut targets = Vec::new();
-    let mut copy_target = None;
+    let mut redirects = Vec::new();
+    let mut copies = Vec::new();
     let mut byte_rate = None;
     let mut packet_rate = None;
     let mut marking = None;
@@ -360,8 +375,13 @@ impl RouteInfo<'_> {
       .chain(self.ipv6_ext_comm.iter().copied().filter_map(Ipv6ExtCommunity::action));
     for action in actions {
       match action {
-        RedirectToIp { ip, copy: false } => targets.push(ip),
-        RedirectToIp { ip, copy: true } => copy_target = Some(ip),
+        RedirectToIp { ip, copy: false } => redirects.push(ip),
+        RedirectToIp { ip, copy: true } => {
+          // The dup expression belongs to the packet's address family.
+          if ip.is_ipv4() == (afi == Afi::Ipv4) {
+            copies.push(ip);
+          }
+        }
         TrafficRateBytes { rate, .. } => byte_rate = Some(rate),
         TrafficRatePackets { rate, .. } => packet_rate = Some(rate),
         TrafficMarking { dscp } => marking = Some(dscp),
@@ -374,22 +394,12 @@ impl RouteInfo<'_> {
     let mut block = StatementBlock::new();
     let log = sample.then(|| stmt::Statement::Log(Some(stmt::Log::new(None))));
 
-    // An inline copy cannot participate in policy routing. Keep it separate
-    // so it never displaces a forwarding candidate.
-    let target = if targets.is_empty() {
-      if let Some(ip) = copy_target {
-        block.push(stmt::Statement::Dup(stmt::Dup {
-          addr: Str(ip.to_string().into()),
-          dev: None,
-        }));
-      }
-      None
-    } else {
-      // The community sets are ordered by family and address. Reserved
-      // bits can give the same target multiple wire representations.
-      targets.dedup();
-      Some(RedirectTargets { ips: targets, sample })
-    };
+    // Community sets are ordered by family and address. Reserved bits can
+    // give the same target multiple wire representations within each mode.
+    redirects.dedup();
+    copies.dedup();
+    let target =
+      (!redirects.is_empty() || !copies.is_empty()).then_some(ForwardingTargets { redirects, copies, sample });
 
     for (rate, unit) in [(byte_rate, "bytes"), (packet_rate, "packets")] {
       let Some(rate) = rate else { continue };
@@ -788,7 +798,7 @@ mod tests {
     Ok(())
   }
 
-  fn action_rules(actions: &[TrafficFilterAction]) -> (StatementBranch<'static>, Option<RedirectTargets>) {
+  fn action_rules(actions: &[TrafficFilterAction]) -> (StatementBranch<'static>, Option<ForwardingTargets>) {
     let mut info = RouteInfo::default();
     for action in actions {
       match action.into_ext_comm() {
@@ -829,7 +839,10 @@ mod tests {
       TrafficRatePackets { desc: 0, rate },
       TrafficMarking { dscp: 15 },
     ]);
-    assert_eq!(route, Some(RedirectTargets { ips: vec![ip], sample: true }));
+    assert_eq!(
+      route,
+      Some(ForwardingTargets { redirects: vec![ip], copies: vec![], sample: true })
+    );
     if rate == 0. {
       assert_eq!(rules[0].as_slice(), [DROP]);
     } else {
@@ -841,20 +854,17 @@ mod tests {
         Some(&mangle_stmt(make_payload_field("ip", "dscp"), Number(15)))
       );
     }
-    assert_eq!(
-      redirect_stmts(234, true),
-      [
-        stmt::Statement::Log(Some(stmt::Log::new(None))),
-        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(234)),
-        ACCEPT,
-      ]
-    );
+    assert_eq!(forwarding_stmts(Forwarding::Redirect(234), true), [
+      stmt::Statement::Log(Some(stmt::Log::new(None))),
+      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(234)),
+      ACCEPT,
+    ]);
   }
 
   #[test]
   fn redirect_candidates_ignore_reserved_bits_and_keep_fallback() {
     let mut info = RouteInfo::default();
-    for flags in [0, 0xfe] {
+    for flags in [0, 1, 0xfe, 0xff] {
       info
         .ext_comm
         .insert(ExtCommunity::from_bytes([0x01, 0x0c, 192, 0, 2, 1, 0, flags]));
@@ -865,45 +875,52 @@ mod tests {
     let drop = TrafficRateBytes { desc: 0, rate: 0. };
     info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
     let (rules, targets) = info.to_nft_stmts(Afi::Ipv4);
-    assert_eq!(targets.unwrap().ips, ["192.0.2.1".parse().unwrap(), IpAddr::V6(v6)]);
+    let v4: IpAddr = "192.0.2.1".parse().unwrap();
+    let targets = targets.unwrap();
+    assert_eq!(targets.redirects, [v4, IpAddr::V6(v6)]);
+    assert_eq!(targets.copies, [v4]);
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].as_slice(), [DROP]);
   }
 
   #[test]
-  fn invalid_copy_does_not_displace_forwarding_target() {
+  fn cross_family_copy_does_not_displace_forwarding_target() {
     let ip = "192.0.2.1".parse().unwrap();
     let (rules, targets) = action_rules(&[
       RedirectToIp { ip, copy: false },
-      RedirectToIp { ip: "ff02::1".parse().unwrap(), copy: true },
+      RedirectToIp { ip: "2001:db8::1".parse().unwrap(), copy: true },
       TrafficRatePackets { desc: 0, rate: 0. },
     ]);
-    assert_eq!(targets.unwrap().ips, [ip]);
+    assert_eq!(targets.unwrap(), ForwardingTargets {
+      redirects: vec![ip],
+      copies: vec![],
+      sample: false
+    });
     assert_eq!(rules[0].as_slice(), [DROP]);
   }
 
   #[test_case(false)]
   #[test_case(true)]
   fn copy_precedes_original_actions_and_respects_terminal(terminal: bool) {
+    let ip = "192.0.2.1".parse().unwrap();
     let (rules, route) = action_rules(&[
-      RedirectToIp { ip: "192.0.2.1".parse().unwrap(), copy: true },
+      RedirectToIp { ip, copy: true },
       TrafficRateBytes { desc: 0, rate: 1000. },
       TrafficRatePackets { desc: 0, rate: 100. },
       TrafficMarking { dscp: 15 },
-      TrafficAction { terminal, sample: false },
+      TrafficAction { terminal, sample: true },
     ]);
-    assert_eq!(route, None);
+    assert_eq!(route.unwrap().copies, [ip]);
+    assert_eq!(forwarding_stmts(Forwarding::Copy(ip), true), [stmt::Statement::Dup(
+      stmt::Dup { addr: Str("192.0.2.1".into()), dev: None }
+    )]);
     assert_eq!(rules.len(), 3);
-    assert_eq!(
-      rules[0].as_slice(),
-      [
-        stmt::Statement::Dup(stmt::Dup { addr: Str("192.0.2.1".into()), dev: None }),
-        make_limit(true, 1000, "bytes", "second"),
-        DROP,
-      ]
-    );
+    assert_eq!(rules[0].as_slice(), [make_limit(true, 1000, "bytes", "second"), DROP]);
     assert_eq!(rules[1].as_slice(), [make_limit(true, 100, "packets", "second"), DROP]);
-    let mut expected = vec![mangle_stmt(make_payload_field("ip", "dscp"), Number(15))];
+    let mut expected = vec![
+      stmt::Statement::Log(Some(stmt::Log::new(None))),
+      mangle_stmt(make_payload_field("ip", "dscp"), Number(15)),
+    ];
     if terminal {
       expected.push(ACCEPT);
     }
@@ -912,19 +929,14 @@ mod tests {
 
   #[test]
   fn copy_before_unconditional_drop() {
-    let (rules, route) = action_rules(&[
-      RedirectToIp { ip: "192.0.2.1".parse().unwrap(), copy: true },
-      TrafficRatePackets { desc: 0, rate: 0. },
-    ]);
-    assert_eq!(route, None);
+    let ip = "192.0.2.1".parse().unwrap();
+    let (rules, route) = action_rules(&[RedirectToIp { ip, copy: true }, TrafficRatePackets {
+      desc: 0,
+      rate: 0.,
+    }]);
+    assert_eq!(route.unwrap().copies, [ip]);
     assert_eq!(rules.len(), 1);
-    assert_eq!(
-      rules[0].as_slice(),
-      [
-        stmt::Statement::Dup(stmt::Dup { addr: Str("192.0.2.1".into()), dev: None }),
-        DROP,
-      ]
-    );
+    assert_eq!(rules[0].as_slice(), [DROP]);
   }
 
   #[test_case(false, "::1:1234:5678:0:0/96", 60, &[(252, 4, 1), (256, 32, 0x12345678)])]

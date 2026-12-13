@@ -291,9 +291,7 @@ impl RtNetlink {
       None | Some(Ok(_)) => Ok(None),
       // Only during a destination lookup, blackhole and prohibit routes
       // return EINVAL and EACCES respectively. Installation errors propagate.
-      Some(Err(NetlinkError(e))) if matches!(-e.raw_code(), ENETUNREACH | EHOSTUNREACH | EINVAL | EACCES) => {
-        Ok(None)
-      }
+      Some(Err(NetlinkError(e))) if matches!(-e.raw_code(), ENETUNREACH | EHOSTUNREACH | EINVAL | EACCES) => Ok(None),
       Some(Err(error)) => Err(error.into()),
     }
   }

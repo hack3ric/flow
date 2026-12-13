@@ -490,6 +490,104 @@ async fn test_rule_handles_are_scoped_to_family() -> anyhow::Result<()> {
   Ok(())
 }
 
+fn with_actions(actions: impl IntoIterator<Item = TrafficFilterAction>) -> RouteInfo<'static> {
+  let mut info = RouteInfo::default();
+  for action in actions {
+    match action.into_ext_comm() {
+      either::Either::Left(comm) => info.ext_comm.insert(comm),
+      either::Either::Right(comm) => info.ipv6_ext_comm.insert(comm),
+    };
+  }
+  info
+}
+
+#[apply(test_local!)]
+async fn test_copy_packets() -> anyhow::Result<()> {
+  use TrafficFilterAction::*;
+  use nix::sys::socket::{AddressFamily, LinkAddr, SockFlag, SockProtocol, SockType, recvfrom, socket};
+  use std::os::fd::AsRawFd;
+  use tokio::net::UdpSocket;
+
+  let table_id = 0xffff00e0;
+  let (mut kernel, name) = hooked_kernel(table_id).await?;
+  let (conn, handle, _) = rtnetlink::new_connection()?;
+  tokio::spawn(conn);
+  for (afi, local, network, target) in [
+    (Ipv4, "127.0.0.71", "198.18.14.1/24", "198.18.14.2"),
+    (Ipv6, "::1", "fd1e::1/64", "fd1e::2"),
+  ] {
+    let target = target.parse()?;
+    let link = create_dummy_link(&handle, network.parse()?).await?;
+    handle
+      .neighbours()
+      .add(link, target)
+      .link_local_address(&[2, 0, 0, 0, 0, 2])
+      .execute()
+      .await?;
+    let tap = socket(
+      AddressFamily::Packet,
+      SockType::Raw,
+      SockFlag::SOCK_NONBLOCK,
+      SockProtocol::EthAll,
+    )?;
+    let udp = UdpSocket::bind((local.parse::<IpAddr>()?, 0)).await?;
+    let addr = udp.local_addr()?;
+    // Both source and destination match the port. Only one copy should leave.
+    let spec = Flowspec::new(afi)
+      .with(Component::DstPrefix(addr.ip().into(), 0))?
+      .with(Component::Protocol(Op::eq(17).into()))?
+      .with(Component::Port(Op::eq(addr.port().into()).into()))?;
+    let copy = RedirectToIp { ip: target, copy: true };
+    let drop = TrafficRatePackets { desc: 0, rate: 0. };
+    let pass = kernel.apply(&spec, None, &with_actions([copy])).await?;
+    udp.send_to(b"copy-accept", addr).await?;
+    kernel.remove(&pass).await;
+    let blocked = kernel.apply(&spec, None, &with_actions([copy, drop])).await?;
+    udp.send_to(b"copy-drop", addr).await?;
+    kernel.remove(&blocked).await;
+    let next = kernel.apply(&spec, None, &with_actions([drop])).await?;
+    let info = with_actions([copy, TrafficAction { terminal: false, sample: false }]);
+    let continuing = kernel.apply(&spec, Some(&next), &info).await?;
+    udp.send_to(b"copy-continue", addr).await?;
+    for family in [IpVersion::V4, IpVersion::V6] {
+      assert!(get_ip_route(&handle, family.clone(), table_id).await?.is_empty());
+      let rule = make_ip_rule_mark(family.clone(), 100, table_id, table_id);
+      assert!(!get_ip_rule(&handle, family).await?.contains(&rule));
+    }
+    kernel.remove(&continuing).await;
+    kernel.remove(&next).await;
+    assert_eq!(table_rules(afi, &name).await?.len(), 1);
+
+    // A marker sent after withdrawal bounds the receive check without sleeps.
+    udp.send_to(b"marker", addr).await?;
+    for expected in [b"copy-accept".as_slice(), b"marker"] {
+      let mut buf = [0; 64];
+      let len = tokio::time::timeout(Duration::from_secs(1), udp.recv(&mut buf)).await??;
+      assert_eq!(&buf[..len], expected);
+    }
+
+    let payloads = [b"copy-accept".as_slice(), b"copy-drop", b"copy-continue", b"marker"];
+    let mut copies = Vec::new();
+    let mut frame = [0; 2048];
+    loop {
+      match recvfrom::<LinkAddr>(tap.as_raw_fd(), &mut frame) {
+        Ok((n, Some(src))) if src.ifindex() == link as usize && src.pkttype() == libc::PACKET_OUTGOING => {
+          if let Some(payload) = payloads.iter().find(|p| frame[..n].ends_with(p)) {
+            copies.push(*payload);
+          }
+        }
+        Ok(_) => {}
+        Err(nix::errno::Errno::EAGAIN) => break,
+        Err(error) => return Err(error.into()),
+      }
+    }
+    assert_eq!(copies, payloads[..3], "{afi}");
+    remove_link(&handle, link).await?;
+  }
+  kernel.terminate().await;
+  Ok(())
+}
+
 #[apply(test_local!)]
 async fn test_port_fallback_runs_once() -> anyhow::Result<()> {
   use TrafficFilterAction::*;
