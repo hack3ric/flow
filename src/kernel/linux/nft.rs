@@ -764,6 +764,8 @@ impl Op<Numeric> {
       Eq => Some((self.value..=self.value, None)),
       Le => Some((0..=self.value, None)),
       Ge => Some((self.value..=u64::MAX, None)),
+      Ne if self.value == 0 => Some((1..=u64::MAX, None)),
+      Ne if self.value == u64::MAX => Some((0..=u64::MAX - 1, None)),
       Ne => Some((0..=self.value - 1, Some(self.value + 1..=u64::MAX))),
       True => Some((0..=u64::MAX, None)),
     }
@@ -788,10 +790,10 @@ impl Op<Numeric> {
     let (flags, value) = match (f, n.cmp(&0)) {
       (_, Equal) => return self,
       (False | True, _) => (f, 0),
-      (Lt | Le | Eq | Ne, Less) => self.value.checked_sub(diff).map(|v| (f, v)).unwrap_or((False, 0)),
-      (Lt | Le, Greater) => self.value.checked_add(diff).map(|v| (f, v)).unwrap_or((True, 0)),
-      (Gt | Ge | Eq | Ne, Greater) => self.value.checked_add(diff).map(|v| (f, v)).unwrap_or((False, 0)),
-      (Gt | Ge, Less) => self.value.checked_sub(diff).map(|v| (f, v)).unwrap_or((True, 0)),
+      (Lt | Le | Eq, Less) => self.value.checked_sub(diff).map(|v| (f, v)).unwrap_or((False, 0)),
+      (Lt | Le | Ne, Greater) => self.value.checked_add(diff).map(|v| (f, v)).unwrap_or((True, 0)),
+      (Gt | Ge | Eq, Greater) => self.value.checked_add(diff).map(|v| (f, v)).unwrap_or((False, 0)),
+      (Gt | Ge | Ne, Less) => self.value.checked_sub(diff).map(|v| (f, v)).unwrap_or((True, 0)),
     };
 
     let flags = self.flags & Self::AND | flags as u8;
@@ -1059,6 +1061,21 @@ mod tests {
       .collect();
     assert_eq!(stmts.as_slice(), expected);
     Ok(())
+  }
+
+  #[test_case(0, 1..=u64::MAX; "zero")]
+  #[test_case(u64::MAX, 0..=u64::MAX - 1; "maximum")]
+  fn test_numeric_ne_boundary(value: u64, expected: RangeInclusive<u64>) {
+    assert_eq!(Op::ne(value).to_ranges(), Some((expected, None)));
+    assert!(Op::eq(value).and(Op::ne(value)).to_ranges().is_empty());
+  }
+
+  #[test_case(39, -40; "below zero after IPv6 length adjustment")]
+  #[test_case(u64::MAX, 1; "above maximum")]
+  fn test_numeric_ne_offset_out_of_range(value: u64, offset: i64) {
+    let op = Op::ne(value).make_and().offset(offset);
+    assert!(op.is_and());
+    assert_eq!(op.to_ranges(), Some((0..=u64::MAX, None)));
   }
 
   #[test_case(&[0x03, 114, 0x54, 2, 2, 0x81, 1], &[1..=1, 114..=513])]

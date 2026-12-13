@@ -595,6 +595,25 @@ async fn test_ports_only_match_tcp_and_udp() -> anyhow::Result<()> {
 }
 
 #[apply(test_local!)]
+async fn test_dscp_not_equal_zero() -> anyhow::Result<()> {
+  let dst = Ipv4Addr::new(127, 0, 0, 79);
+  let (mut kernel, name) = ipv4_output_kernel(0xffff0130, dst).await?;
+  let socket = tokio::net::UdpSocket::bind((dst, 0)).await?;
+  let addr = socket.local_addr()?;
+  let spec = Flowspec::new_v4().with(Component::Dscp(Op::ne(0).into()))?;
+  let drop = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);
+  kernel.apply(&spec, None, &drop).await?;
+
+  assert_eq!(socket.send_to(b"plain", addr).await?, 5);
+  for dscp in [1, 63] {
+    socket.set_tos_v4(dscp << 2)?;
+    let error = socket.send_to(b"marked", addr).await.unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+  }
+  close_output_kernel(kernel, &name).await
+}
+
+#[apply(test_local!)]
 async fn test_rule_handles_are_scoped_to_family() -> anyhow::Result<()> {
   let (mut kernel, _, name) = redirect_kernel(0xffff00d0).await?;
   let v4 = Flowspec::new_v4().with(Component::DstPrefix("192.0.2.0/24".parse()?, 0))?;
