@@ -633,7 +633,7 @@ async fn test_ipv6_fragment_matching() -> anyhow::Result<()> {
 }
 
 #[apply(test_local!)]
-async fn test_port_and_tcp_flags_protocols() -> anyhow::Result<()> {
+async fn test_transport_protocols() -> anyhow::Result<()> {
   use nix::errno::Errno;
   use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn, sendto, socket};
   use std::os::fd::AsRawFd;
@@ -657,6 +657,9 @@ async fn test_port_and_tcp_flags_protocols() -> anyhow::Result<()> {
     (Component::DstPort(Op::eq(63487).into()), tcp_udp),
     (Component::Port(Op::eq(2048).into()), tcp_udp),
     (Component::Port(Op::eq(63487).into()), tcp_udp),
+    (Component::IcmpType(Op::ge(0).into()), &[1]),
+    (Component::IcmpCode(Op::ge(0).into()), &[1]),
+    (Component::IcmpType(Op::eq(3).into()), &[]),
     (Component::TcpFlags(Op::all(0).into()), &[6]),
     (Component::TcpFlags(Op::not_any(Op::SYN).into()), &[6]),
     (Component::TcpFlags(Op::any(Op::SYN).into()), &[]),

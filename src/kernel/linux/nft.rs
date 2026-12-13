@@ -181,20 +181,22 @@ impl Flowspec {
     let tcp_flags = set.contains(&CK::TcpFlags);
     let icmp = set.contains(&CK::IcmpType) || set.contains(&CK::IcmpCode);
     let ports = set.contains(&CK::Port) || set.contains(&CK::DstPort) || set.contains(&CK::SrcPort);
-    let transport = match (tcp_flags, icmp) {
-      (false, false) => Transport::Unknown,
-      (false, true) if !ports => Transport::Icmp,
-      (true, false) => Transport::Tcp,
+    let (transport, protocols): (_, &[u64]) = match (tcp_flags, icmp, ports) {
+      (false, false, false) => (Transport::Unknown, &[]),
+      (false, false, true) => (Transport::Unknown, &[6, 17]),
+      (true, false, _) => (Transport::Tcp, &[6]),
+      (false, true, false) if self.is_ipv4() => (Transport::Icmp, &[1]),
+      (false, true, false) => (Transport::Icmp, &[58]),
       _ => return Err(Error::MatchNothing),
     };
 
-    // Keep the protocol restriction even when port or TCP flags expressions
-    // simplify away (RFC 8955 Sections 4.2.2.4 and 4.2.2.9).
-    let protocol_guard = if ports || tcp_flags {
+    // Preserve the implied protocol even when a transport field matches every
+    // value (RFC 8955 Sections 4.2.2.4 to 4.2.2.9, RFC 8956 Sections 3.4 and 3.5).
+    let protocol_guard = if !protocols.is_empty() {
       let protocol = set.get(&CK::Protocol).map(|c| &c.0);
-      let allowed = [6, 17]
-        .into_iter()
-        .filter(|&code| !tcp_flags || code == 6)
+      let allowed = protocols
+        .iter()
+        .copied()
         .filter(|&code| match protocol {
           Some(Component::Protocol(ops)) => ops.op(code),
           _ => true,
@@ -226,11 +228,11 @@ impl Component {
     use Transport::*;
 
     let ip_ver = if afi == Afi::Ipv4 { "ip" } else { "ip6" };
-    let (th, tp_code) = match tp {
-      Tcp => ("tcp", Some(6)),
-      Icmp if afi == Afi::Ipv4 => ("icmp", Some(1)),
-      Icmp => ("icmpv6", Some(58)),
-      Unknown => ("th", None),
+    let th = match tp {
+      Tcp => "tcp",
+      Icmp if afi == Afi::Ipv4 => "icmp",
+      Icmp => "icmpv6",
+      Unknown => "th",
     };
     let result: StatementBranch = match self {
       &DstPrefix(prefix, 0) => prefix_stmt("daddr", prefix).into_iter().map(|x| smallvec_inline![x]).collect(),
@@ -238,10 +240,7 @@ impl Component {
       &DstPrefix(pattern, offset) => pattern_stmt(false, pattern, offset).into_iter().collect(),
       &SrcPrefix(pattern, offset) => pattern_stmt(true, pattern, offset).into_iter().collect(),
 
-      Protocol(ops) => match tp_code {
-        Some(code) => ops.op(code).then(SmallVec::new_const).ok_or(Error::MatchNothing)?,
-        None => range_stmt_branch(make_meta(expr::MetaKey::L4proto), ops, 0xff)?,
-      },
+      Protocol(ops) => range_stmt_branch(make_meta(expr::MetaKey::L4proto), ops, 0xff)?,
 
       Port(ops) => {
         let Some(ports) = range_expr(ops, 0xffff)? else {
@@ -871,27 +870,34 @@ mod tests {
     Ok(())
   }
 
-  #[test_case(None; "implicit TCP")]
-  #[test_case(Some(Op::eq(6).into()); "explicit TCP")]
-  #[test_case(Some(Op::eq(6).or(Op::eq(17))); "TCP or UDP")]
-  fn test_unrestricted_tcp_flags(protocol: Option<Ops<Numeric>>) -> anyhow::Result<()> {
-    let mut spec = Flowspec::new_v6().with(Component::TcpFlags(Op::all(0).into()))?;
+  #[test_case(Component::TcpFlags(Op::all(0).into()), None, 6; "implicit TCP")]
+  #[test_case(Component::TcpFlags(Op::all(0).into()), Some(Op::eq(6).into()), 6; "explicit TCP")]
+  #[test_case(Component::TcpFlags(Op::all(0).into()), Some(Op::eq(6).or(Op::eq(17))), 6; "TCP or UDP")]
+  #[test_case(Component::IcmpType(Op::ge(0).into()), None, 58; "implicit ICMPv6")]
+  #[test_case(Component::IcmpCode(Op::ge(0).into()), Some(Op::eq(17).or(Op::eq(58))), 58; "UDP or ICMPv6")]
+  fn test_unrestricted_transport(
+    component: Component,
+    protocol: Option<Ops<Numeric>>,
+    expected: u32,
+  ) -> anyhow::Result<()> {
+    let mut spec = Flowspec::new_v6().with(component)?;
     if let Some(ops) = protocol {
       spec.insert(Component::Protocol(ops))?;
     }
     let branches = spec.to_nft_stmts()?.collect::<Result<Vec<_>>>()?;
-    let tcp = make_match(stmt::Operator::EQ, make_meta(expr::MetaKey::L4proto), Number(6));
+    let guard = make_match(stmt::Operator::EQ, make_meta(expr::MetaKey::L4proto), Number(expected));
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].len(), 1);
-    assert_eq!(branches[0][0].as_slice(), [tcp]);
+    assert_eq!(branches[0][0].as_slice(), [guard]);
     Ok(())
   }
 
-  #[test]
-  fn test_tcp_flags_excluding_tcp() -> anyhow::Result<()> {
+  #[test_case(Component::TcpFlags(Op::all(0).into()), 6; "TCP flags")]
+  #[test_case(Component::IcmpCode(Op::ge(0).into()), 1; "ICMP code")]
+  fn test_excluded_transport(component: Component, excluded: u64) -> anyhow::Result<()> {
     let spec = Flowspec::new_v4()
-      .with(Component::Protocol(Op::ne(6).into()))?
-      .with(Component::TcpFlags(Op::all(0).into()))?;
+      .with(Component::Protocol(Op::ne(excluded).into()))?
+      .with(component)?;
     assert!(matches!(spec.to_nft_stmts(), Err(Error::MatchNothing)));
     Ok(())
   }
