@@ -20,6 +20,8 @@ Flow receives BGP FlowSpec routes and translates them into Linux firewall rules 
 
 Follow `rustfmt.toml` with two-space indentation and a 120-column limit. Use `snake_case` for modules and functions, `UpperCamelCase` for types, and `SCREAMING_SNAKE_CASE` for constants. Match CI by running `cargo +nightly fmt -- --check` and `RUSTFLAGS="-Dwarnings" cargo +nightly clippy`.
 
+Inside comments and documentations, avoid Unicode section sign (§) and em dashes (—). When mentioning an RFC/draft section, simply use 'Section'.
+
 ## Testing
 
 Keep unit tests beside the implementation in a `#[cfg(test)]` module. Use descriptive names such as `test_flow_attr`, `#[test_case]` for parameterized cases, and Tokio for async tests. Put daemon and kernel scenarios in `src/integration_tests/`. Add regression cases for fixes. CI sets no coverage percentage.

@@ -225,7 +225,8 @@ impl RtNetlink {
   /// Leave an unreachable route in place until the caller has disabled marking.
   pub async fn refresh_forwarding(&mut self, entry: &mut RouteEntry, activating: bool) -> Result<Option<u32>> {
     // Preserve the previous preference for the last community, but only
-    // select a target once its forwarding route is usable (draft-16 §2.2).
+    // select a target once its forwarding route is usable (draft-16 Section
+    // 2.2).
     let mut first_error = None;
     for i in (0..entry.targets.len()).rev() {
       let target = entry.targets[i];

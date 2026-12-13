@@ -340,7 +340,7 @@ pub(super) struct RedirectTargets {
   pub sample: bool,
 }
 
-// draft-ietf-idr-flowspec-redirect-ip-16 §2.2.2: a redirect always
+// draft-ietf-idr-flowspec-redirect-ip-16 Section 2.2.2: a redirect always
 // terminates, bypassing all fallback actions including rate and marking.
 fn redirect_stmts(table_id: u32, sample: bool) -> Vec<stmt::Statement<'static>> {
   let mut block = Vec::new();
@@ -851,11 +851,14 @@ mod tests {
         Some(&mangle_stmt(make_payload_field("ip", "dscp"), Number(15)))
       );
     }
-    assert_eq!(redirect_stmts(234, true), [
-      stmt::Statement::Log(Some(stmt::Log::new(None))),
-      mangle_stmt(make_meta(expr::MetaKey::Mark), Number(234)),
-      ACCEPT,
-    ]);
+    assert_eq!(
+      redirect_stmts(234, true),
+      [
+        stmt::Statement::Log(Some(stmt::Log::new(None))),
+        mangle_stmt(make_meta(expr::MetaKey::Mark), Number(234)),
+        ACCEPT,
+      ]
+    );
   }
 
   #[test]
@@ -901,11 +904,14 @@ mod tests {
     ]);
     assert_eq!(route, None);
     assert_eq!(rules.len(), 3);
-    assert_eq!(rules[0].as_slice(), [
-      stmt::Statement::Dup(stmt::Dup { addr: Str("192.0.2.1".into()), dev: None }),
-      make_limit(true, 1000, "bytes", "second"),
-      DROP,
-    ]);
+    assert_eq!(
+      rules[0].as_slice(),
+      [
+        stmt::Statement::Dup(stmt::Dup { addr: Str("192.0.2.1".into()), dev: None }),
+        make_limit(true, 1000, "bytes", "second"),
+        DROP,
+      ]
+    );
     assert_eq!(rules[1].as_slice(), [make_limit(true, 100, "packets", "second"), DROP]);
     let mut expected = vec![mangle_stmt(make_payload_field("ip", "dscp"), Number(15))];
     if terminal {
@@ -922,10 +928,13 @@ mod tests {
     ]);
     assert_eq!(route, None);
     assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].as_slice(), [
-      stmt::Statement::Dup(stmt::Dup { addr: Str("192.0.2.1".into()), dev: None }),
-      DROP,
-    ]);
+    assert_eq!(
+      rules[0].as_slice(),
+      [
+        stmt::Statement::Dup(stmt::Dup { addr: Str("192.0.2.1".into()), dev: None }),
+        DROP,
+      ]
+    );
   }
 
   #[test_case(false, "::1:1234:5678:0:0/96", 60, &[(252, 4, 1), (256, 32, 0x12345678)])]
