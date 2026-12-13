@@ -30,7 +30,7 @@ use rand::Rng;
 use rand::distr::Alphanumeric;
 use rtnetlink::Error::NetlinkError;
 use rtnetlink::packet_route::route::{RouteAttribute, RouteHeader, RouteScope, RouteType, RouteVia};
-use rtnetlink::{IpVersion, RouteMessageBuilder};
+use rtnetlink::{IpVersion, LinkMessageBuilder, LinkUnspec, RouteMessageBuilder};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -614,6 +614,8 @@ async fn test_copy_target_failover() -> anyhow::Result<()> {
   ]);
   let link = create_dummy_link(&handle, "198.18.15.1/24".parse()?).await?;
   let id = kernel.apply(&spec, None, &info).await?;
+  // Consume the first timer tick so it can't mask a missed link event.
+  process_until(&mut kernel, KernelEvent::Rescan).await?;
   let initial = table_rules(Ipv4, &name).await?;
   let chain = action_chain(&initial[&name][0].expr);
   let check = async |head: Vec<Statement<'static>>| -> anyhow::Result<()> {
@@ -654,6 +656,16 @@ async fn test_copy_target_failover() -> anyhow::Result<()> {
   })
   .await?;
   check(copy_rule(backup)).await?;
+
+  // Link down can remove the connected route without RTM_DELROUTE.
+  let link_msg = || LinkMessageBuilder::<LinkUnspec>::new().index(low);
+  handle.link().set(link_msg().down().build()).execute().await?;
+  process_until(&mut kernel, KernelEvent::Rescan).await?;
+  check(redirect_rule(table_id)).await?;
+  handle.link().set(link_msg().up().build()).execute().await?;
+  process_until(&mut kernel, KernelEvent::RouteChanged("198.18.16.0/24".parse()?)).await?;
+  check(copy_rule(backup)).await?;
+
   remove_link(&handle, low).await?;
   process_until(&mut kernel, KernelEvent::Rescan).await?;
   check(redirect_rule(table_id)).await?;

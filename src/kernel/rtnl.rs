@@ -8,6 +8,7 @@ use libc::{EACCES, EHOSTUNREACH, EINVAL, ENETUNREACH};
 use log::{debug, trace};
 use rtnetlink::Error::NetlinkError;
 use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
+use rtnetlink::packet_route::link::LinkFlags;
 use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteType, RouteVia};
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
@@ -208,7 +209,12 @@ impl RtNetlink {
         Some((msg, _)) = self.msgs.next() => {
           let InnerMessage(msg) = msg.payload else { continue };
           let event = match msg {
-            // Removing a link can silently remove its connected IPv4 routes.
+            // Taking a link down or deleting it can silently remove connected IPv4 routes.
+            NewLink(msg)
+              if msg.header.change_mask.contains(LinkFlags::Up) && !msg.header.flags.contains(LinkFlags::Up) =>
+            {
+              KernelEvent::Rescan
+            }
             DelLink(_) => KernelEvent::Rescan,
             NewRoute(msg) => KernelEvent::RouteChanged(route_msg_dst_prefix(msg)),
             DelRoute(msg) => {
