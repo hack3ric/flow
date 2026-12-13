@@ -22,6 +22,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelEvent {
   RouteChanged(IpPrefix),
+  RuleChanged(IpPrefix),
   RouteDeleted { table_id: u32, prefix: IpPrefix },
   Rescan,
 }

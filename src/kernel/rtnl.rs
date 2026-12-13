@@ -1,5 +1,4 @@
-use super::{Kernel, KernelEvent, Result};
-use crate::bgp::flow::Flowspec;
+use super::{KernelEvent, Result};
 use crate::net::{Afi, IpPrefix};
 use crate::util::grace;
 use clap::Args;
@@ -22,18 +21,17 @@ use tokio::select;
 use tokio::time::{Interval, interval};
 
 #[derive(Debug)]
-pub struct RtNetlink<K: Kernel> {
+pub struct RtNetlink {
   args: RtNetlinkArgs,
   handle: Handle,
   msgs: UnboundedReceiver<(NetlinkMessage<RouteNetlinkMessage>, rtnetlink::sys::SocketAddr)>,
-  routes: BTreeMap<K::Handle, RouteEntry>,
   rules: BTreeMap<u32, BTreeSet<IpPrefix>>,
   timer: Interval,
   #[cfg(test)]
   pub(crate) invalid_oif_once: bool,
 }
 
-impl<K: Kernel> RtNetlink<K> {
+impl RtNetlink {
   pub fn new(args: RtNetlinkArgs) -> io::Result<Self> {
     use MulticastGroup::*;
     // Multicast notifications can carry the same sequence number as an
@@ -48,7 +46,6 @@ impl<K: Kernel> RtNetlink<K> {
       args,
       handle,
       msgs,
-      routes: BTreeMap::new(),
       rules: BTreeMap::new(),
       timer: interval(Duration::from_secs(scan_time)),
       #[cfg(test)]
@@ -56,9 +53,7 @@ impl<K: Kernel> RtNetlink<K> {
     })
   }
 
-  pub async fn add(&mut self, id: K::Handle, spec: &Flowspec, next_hop: IpAddr) -> Result<(u32, bool)> {
-    let prefix = spec.dst_prefix();
-    let attrs = self.get_route(prefix.afi(), next_hop).await?;
+  async fn add(&mut self, prefix: IpPrefix, attrs: Option<&[RouteAttribute]>) -> Result<u32> {
     let table_id = self.next_table_for(prefix);
     let new_table = !self.rules.contains_key(&table_id);
     if new_table {
@@ -76,7 +71,7 @@ impl<K: Kernel> RtNetlink<K> {
       }
     }
 
-    if let Err(error) = self.install(prefix, table_id, attrs.as_deref()).await {
+    if let Err(error) = self.install(prefix, table_id, attrs).await {
       if new_table {
         self.del_rule(table_id).await;
       }
@@ -84,13 +79,8 @@ impl<K: Kernel> RtNetlink<K> {
     }
 
     // Only installed routes may reserve prefixes in a shared table.
-    let reachable = attrs.is_some();
     self.rules.entry(table_id).or_default().insert(prefix);
-    self.routes.insert(
-      id,
-      RouteEntry { prefix, next_hop, table_id, attrs, needs_install: false },
-    );
-    Ok((table_id, reachable))
+    Ok(table_id)
   }
 
   async fn install(&mut self, prefix: IpPrefix, table_id: u32, attrs: Option<&[RouteAttribute]>) -> Result<()> {
@@ -128,8 +118,8 @@ impl<K: Kernel> RtNetlink<K> {
       .unwrap_or_else(|| self.next_table())
   }
 
-  pub async fn del(&mut self, id: &K::Handle) {
-    let Some(RouteEntry { prefix, table_id, .. }) = self.routes.remove(id) else {
+  pub async fn del(&mut self, route: RouteEntry) {
+    let RouteEntry { prefix, table_id: Some(table_id), .. } = route else {
       return;
     };
     self.del_route(table_id, prefix).await;
@@ -178,10 +168,6 @@ impl<K: Kernel> RtNetlink<K> {
     );
   }
 
-  pub fn is_empty(&self) -> bool {
-    self.routes.is_empty()
-  }
-
   pub async fn next_event(&mut self) -> KernelEvent {
     use NetlinkPayload::*;
     use RouteNetlinkMessage::*;
@@ -226,7 +212,7 @@ impl<K: Kernel> RtNetlink<K> {
               }).unwrap_or(u32::from(msg.header.table));
               KernelEvent::RouteDeleted { table_id, prefix: route_msg_dst_prefix(msg) }
             }
-            NewRule(msg) | DelRule(msg) => KernelEvent::RouteChanged(af_to_wildcard(msg.header.family)),
+            NewRule(msg) | DelRule(msg) => KernelEvent::RuleChanged(af_to_wildcard(msg.header.family)),
             _ => continue,
           };
           trace!("rtnetlink: {event:?}");
@@ -236,62 +222,39 @@ impl<K: Kernel> RtNetlink<K> {
     }
   }
 
-  pub fn affected(&mut self, event: KernelEvent) -> Vec<K::Handle>
-  where
-    K::Handle: Clone,
-  {
-    self
-      .routes
-      .iter_mut()
-      .filter_map(|(id, entry)| {
-        let affected = match event {
-          // The managed destination need not contain the redirect's next hop.
-          KernelEvent::RouteDeleted { table_id, prefix } if table_id == entry.table_id && prefix == entry.prefix => {
-            entry.needs_install = true;
-            true
-          }
-          KernelEvent::RouteChanged(prefix) | KernelEvent::RouteDeleted { prefix, .. } => {
-            prefix.contains(entry.next_hop)
-          }
-          KernelEvent::Rescan => true,
-        };
-        affected.then(|| id.clone())
-      })
-      .collect()
-  }
-
   /// Leave an unreachable route in place until the caller has disabled marking.
-  pub async fn refresh_forwarding(&mut self, id: &K::Handle, activating: bool) -> Result<Option<u32>> {
-    let entry = &self.routes[id];
+  pub async fn refresh_forwarding(&mut self, entry: &mut RouteEntry, activating: bool) -> Result<Option<u32>> {
     let lookup = self.get_route(entry.prefix.afi(), entry.next_hop).await;
     // A previous mark insertion may have failed after installing the route.
     // On activation, reinstall even if a deletion notification is still queued.
-    let entry = self.routes.get_mut(id).unwrap();
     entry.needs_install |= match &lookup {
       Ok(attrs) => (activating && attrs.is_some()) || entry.attrs != *attrs,
       Err(_) => true,
     };
     match lookup? {
-      Some(attrs) => self.update(id, Some(attrs)).await.map(Some),
+      Some(attrs) => self.update(entry, Some(attrs)).await.map(Some),
       None => Ok(None),
     }
   }
 
-  pub async fn install_throw(&mut self, id: &K::Handle) -> Result<()> {
-    self.update(id, None).await?;
+  pub async fn install_throw(&mut self, entry: &mut RouteEntry) -> Result<()> {
+    self.update(entry, None).await?;
     Ok(())
   }
 
-  async fn update(&mut self, id: &K::Handle, attrs: Option<Vec<RouteAttribute>>) -> Result<u32> {
-    let entry = &self.routes[id];
-    let table = entry.table_id;
-    if entry.needs_install {
-      debug!("route attrs: {:?} -> {attrs:?}", entry.attrs);
-      self.install(entry.prefix, table, attrs.as_deref()).await?;
-      let entry = self.routes.get_mut(id).unwrap();
-      entry.attrs = attrs;
-      entry.needs_install = false;
-    }
+  async fn update(&mut self, entry: &mut RouteEntry, attrs: Option<Vec<RouteAttribute>>) -> Result<u32> {
+    let table = match entry.table_id {
+      Some(table) if !entry.needs_install => return Ok(table),
+      Some(table) => {
+        debug!("route attrs: {:?} -> {attrs:?}", entry.attrs);
+        self.install(entry.prefix, table, attrs.as_deref()).await?;
+        table
+      }
+      None => self.add(entry.prefix, attrs.as_deref()).await?,
+    };
+    entry.table_id = Some(table);
+    entry.attrs = attrs;
+    entry.needs_install = false;
     Ok(table)
   }
 
@@ -354,9 +317,30 @@ impl<K: Kernel> RtNetlink<K> {
 pub struct RouteEntry {
   prefix: IpPrefix,
   next_hop: IpAddr,
-  table_id: u32,
+  // Pending redirects own no routing table resources until add succeeds.
+  table_id: Option<u32>,
   attrs: Option<Vec<RouteAttribute>>,
   needs_install: bool,
+}
+
+impl RouteEntry {
+  pub fn new(prefix: IpPrefix, next_hop: IpAddr) -> Self {
+    Self { prefix, next_hop, table_id: None, attrs: None, needs_install: true }
+  }
+
+  pub fn affected(&mut self, event: KernelEvent) -> bool {
+    match event {
+      // The managed destination need not contain the redirect's next hop.
+      KernelEvent::RouteDeleted { table_id, prefix } if Some(table_id) == self.table_id && prefix == self.prefix => {
+        self.needs_install = true;
+        true
+      }
+      KernelEvent::RouteChanged(prefix) | KernelEvent::RouteDeleted { prefix, .. } => prefix.contains(self.next_hop),
+      // Retrying a pending install on its own policy rule rollback would loop.
+      KernelEvent::RuleChanged(prefix) => self.table_id.is_some() && prefix.contains(self.next_hop),
+      KernelEvent::Rescan => true,
+    }
+  }
 }
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]

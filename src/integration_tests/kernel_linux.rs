@@ -555,10 +555,10 @@ async fn test_redirect_fractional_fallback_rates() -> anyhow::Result<()> {
   let link = create_dummy_link(&handle, "fd18::1/64".parse()?).await?;
   let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:8::/48".parse()?, 0))?;
   let mut info = redirect_to("fd18::2".parse()?);
-  for action in [
-    TrafficRateBytes { desc: 0, rate: 0.01 },
-    TrafficRatePackets { desc: 0, rate: 0.25 },
-  ] {
+  for action in [TrafficRateBytes { desc: 0, rate: 0.01 }, TrafficRatePackets {
+    desc: 0,
+    rate: 0.25,
+  }] {
     info.ext_comm.insert(action.into_ext_comm().left().unwrap());
   }
   kernel.apply(&spec, None, &info).await?;
@@ -616,7 +616,8 @@ async fn test_redirect_activation_retry() -> anyhow::Result<()> {
     .build();
   handle.route().del(forwarding).execute().await?;
 
-  // Retry before processing the deletion notification. The next hop is unchanged.
+  // Retry before processing the deletion notification. The next hop is
+  // unchanged.
   kernel.fail_next_route_install();
   assert!(matches!(
     kernel.process(KernelEvent::Rescan).await,
@@ -697,7 +698,8 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   let routes = get_ip_route(&handle, IpVersion::V4, table_id).await?;
   assert!(routes[0].attributes.contains(&RouteAttribute::Gateway(gw.into())));
 
-  // A deleted forwarding route must be repaired even if the next hop is unchanged.
+  // A deleted forwarding route must be repaired even if the next hop is
+  // unchanged.
   let forwarding = RouteMessageBuilder::<Ipv4Addr>::new()
     .table_id(table_id)
     .destination_prefix("172.29.0.0".parse()?, 16)
@@ -760,7 +762,8 @@ async fn test_redirect_refresh_failure() -> anyhow::Result<()> {
   check_redirect(&name, &parent[0], first, Some(table_id), DROP).await?;
   check_redirect(&name, &parent[1], second, Some(table_id), DROP).await?;
 
-  // Linux removes both forwarding routes. Only the first target is still reachable.
+  // Linux removes both forwarding routes. Only the first target is still
+  // reachable.
   remove_link(&handle, old_link).await?;
   let link = create_dummy_link(&handle, "fd13::1/120".parse()?).await?;
   kernel.fail_next_route_install();
@@ -813,21 +816,25 @@ async fn test_failed_route_preserves_table_reuse() -> anyhow::Result<()> {
   let link = create_dummy_link(&handle, "fd10::1/64".parse()?).await?;
   let first = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:1::/48".parse()?, 0))?;
   let second = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:2::/48".parse()?, 0))?;
-  let valid = redirect_to("fd10::2".parse()?);
+  let mut valid = redirect_to("fd10::2".parse()?);
+  let drop = TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 0. };
+  valid.ext_comm.insert(drop.into_ext_comm().left().unwrap());
   let first_id = kernel.apply(&first, None, &valid).await?;
-  let before = table_rules(&name).await?;
   kernel.fail_next_route_install();
-  let failure = kernel.apply(&second, None, &valid).await;
-  assert_eq!(table_rules(&name).await?, before);
-  let after_failure = get_ip_route(&handle, IpVersion::V6, table_id).await?;
   let second_id = kernel.apply(&second, None, &valid).await?;
+  let parent = get_nft_stmts(&name, &name).await?;
+  check_redirect(&name, &parent[0], "2001:db8:1::/48", Some(table_id), DROP).await?;
+  check_redirect(&name, &parent[1], "2001:db8:2::/48", None, DROP).await?;
+  let after_failure = get_ip_route(&handle, IpVersion::V6, table_id).await?;
+  kernel.process(KernelEvent::RouteChanged("fd10::/64".parse()?)).await?;
+  assert_eq!(get_nft_stmts(&name, &name).await?, parent);
+  check_redirect(&name, &parent[1], "2001:db8:2::/48", Some(table_id), DROP).await?;
   let after_retry = get_ip_route(&handle, IpVersion::V6, table_id).await?;
 
   kernel.remove(&first_id).await;
   kernel.remove(&second_id).await;
   kernel.terminate().await;
   remove_link(&handle, link).await?;
-  assert!(matches!(failure, Err(KernelError::RtNetlink(NetlinkError(_)))));
   assert_eq!(after_failure.len(), 1);
   assert_eq!(after_retry.len(), 2);
   for family in [IpVersion::V4, IpVersion::V6] {
@@ -847,15 +854,57 @@ async fn test_partial_policy_rule_failure() -> anyhow::Result<()> {
   *add.message_mut() = existing.clone();
   add.execute().await?;
   let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:3::/48".parse()?, 0))?;
-  let result = kernel.apply(&spec, None, &redirect_to(Ipv6Addr::LOCALHOST)).await;
-  assert_eq!(table_rules(&name).await?, BTreeMap::from([(name, vec![])]));
+  let link = create_dummy_link(&handle, "fd12:3::1/64".parse()?).await?;
+  let mut info = redirect_to("fd12:3::2".parse()?);
+  let drop = TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. };
+  info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
+  let id = kernel.apply(&spec, None, &info).await?;
+  let parent = get_nft_stmts(&name, &name).await?;
+  check_redirect(&name, &parent[0], "2001:db8:3::/48", None, DROP).await?;
+  // Policy notifications from rollback must not start another install.
+  kernel.process(KernelEvent::RuleChanged(IpPrefix::V6_ALL)).await?;
+  assert!(matches!(
+    kernel.process(KernelEvent::Rescan).await,
+    Err(KernelError::RtNetlink(NetlinkError(e))) if e.raw_code() == -libc::EEXIST
+  ));
+  check_redirect(&name, &parent[0], "2001:db8:3::/48", None, DROP).await?;
   let v4 = get_ip_rule(&handle, IpVersion::V4).await?;
-  kernel.terminate().await;
   let v6 = get_ip_rule(&handle, IpVersion::V6).await?;
-  handle.rule().del(existing.clone()).execute().await?;
-  assert!(matches!(result, Err(KernelError::RtNetlink(NetlinkError(e))) if e.raw_code() == -libc::EEXIST));
   assert!(!v4.contains(&make_ip_rule_mark(IpVersion::V4, 100, table_id, table_id)));
   assert!(v6.contains(&existing));
+  handle.rule().del(existing.clone()).execute().await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  check_redirect(&name, &parent[0], "2001:db8:3::/48", Some(table_id), DROP).await?;
+  kernel.remove(&id).await;
+  assert!(!get_ip_rule(&handle, IpVersion::V6).await?.contains(&existing));
+  kernel.terminate().await;
+  remove_link(&handle, link).await?;
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_withdraw_pending_redirect() -> anyhow::Result<()> {
+  let table_id = 0xffff00a0;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
+  let existing = make_ip_rule_mark(IpVersion::V6, 100, table_id, table_id);
+  let mut add = handle.rule().add().v6();
+  *add.message_mut() = existing.clone();
+  add.execute().await?;
+  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:9::/48".parse()?, 0))?;
+  let mut info = redirect_to(Ipv6Addr::LOCALHOST);
+  let drop = TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 0. };
+  info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
+  let id = kernel.apply(&spec, None, &info).await?;
+  let parent = get_nft_stmts(&name, &name).await?;
+  check_redirect(&name, &parent[0], "2001:db8:9::/48", None, DROP).await?;
+
+  kernel.remove(&id).await;
+  assert!(get_ip_rule(&handle, IpVersion::V6).await?.contains(&existing));
+  handle.rule().del(existing.clone()).execute().await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  assert_eq!(table_rules(&name).await?, BTreeMap::from([(name, vec![])]));
+  assert!(!get_ip_rule(&handle, IpVersion::V6).await?.contains(&existing));
+  kernel.terminate().await;
   Ok(())
 }
 

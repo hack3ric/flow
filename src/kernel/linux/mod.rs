@@ -1,6 +1,6 @@
 pub(crate) mod nft;
 
-use super::rtnl::{RtNetlink, RtNetlinkArgs};
+use super::rtnl::{RouteEntry, RtNetlink, RtNetlinkArgs};
 use super::{Error, Kernel, KernelEvent, Result};
 use crate::bgp::flow::Flowspec;
 use crate::bgp::route::RouteInfo;
@@ -14,12 +14,16 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::pending;
+use std::time::Duration;
+use tokio::time::{Instant, sleep_until};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Linux {
   nft: Nftables,
   #[serde(skip)]
-  rtnl: Option<Box<RtNetlink<Self>>>,
+  rtnl: Option<Box<RtNetlink>>,
+  #[serde(skip)]
+  retry_at: Option<Instant>,
   rtnl_args: RtNetlinkArgs,
   #[serde(skip)]
   redirects: BTreeMap<BTreeSet<u32>, Redirect>,
@@ -27,19 +31,20 @@ pub struct Linux {
 
 #[derive(Debug)]
 struct Redirect {
+  route: RouteEntry,
   chain: Nftables,
   sample: bool,
   rule: Option<u32>,
 }
 
 impl Redirect {
-  async fn refresh(&mut self, rtnl: &mut RtNetlink<Linux>, id: &BTreeSet<u32>) -> Result<()> {
+  async fn refresh(&mut self, rtnl: &mut RtNetlink) -> Result<()> {
     // Only issue a mark while its forwarding route is installed.
-    match rtnl.refresh_forwarding(id, self.rule.is_none()).await {
+    match rtnl.refresh_forwarding(&mut self.route, self.rule.is_none()).await {
       Ok(Some(table)) => self.enable(table).await,
       Ok(None) => {
         self.disable().await?;
-        rtnl.install_throw(id).await
+        rtnl.install_throw(&mut self.route).await
       }
       Err(error) => {
         grace(self.disable().await, "failed to disable stale redirect");
@@ -65,6 +70,17 @@ impl Redirect {
 }
 
 impl Linux {
+  fn connect_rtnl(&mut self) -> Result<()> {
+    if self.rtnl.is_none() {
+      let conn = RtNetlink::new(self.rtnl_args.clone()).inspect_err(|_| {
+        self.retry_at = Some(Instant::now() + Duration::from_secs(self.rtnl_args.route_scan_time));
+      })?;
+      self.rtnl = Some(Box::new(conn));
+      self.retry_at = None;
+    }
+    Ok(())
+  }
+
   #[cfg(test)]
   pub(crate) fn fail_next_route_install(&mut self) {
     self.rtnl.as_mut().unwrap().invalid_oif_once = true;
@@ -75,6 +91,7 @@ impl Linux {
     Ok(Self {
       nft: Nftables::new(table, chain, hooked, hook_priority).await?,
       rtnl: None,
+      retry_at: None,
       rtnl_args: rtnl,
       redirects: BTreeMap::new(),
     })
@@ -98,7 +115,12 @@ impl Kernel for Linux {
         batch.add(chain.rule(block.into_vec(), None));
       }
       actions.push(chain.jump());
-      (target.ip, Redirect { chain, sample: target.sample, rule: None })
+      Redirect {
+        route: RouteEntry::new(spec.dst_prefix(), target.ip),
+        chain,
+        sample: target.sample,
+        rule: None,
+      }
     });
 
     let mut total = 1usize;
@@ -118,9 +140,6 @@ impl Kernel for Linux {
         .collect::<Vec<_>>()
     });
 
-    if redirect.is_some() && self.rtnl.is_none() {
-      self.rtnl = Some(Box::new(RtNetlink::new(self.rtnl_args.clone())?));
-    }
     for stmts in rules {
       if let Some(before) = before {
         batch.add_cmd(NfCmd::Insert(self.nft.rule(stmts, before.first().copied())));
@@ -131,24 +150,23 @@ impl Kernel for Linux {
     let handle = self.nft.install(batch).await?;
     if handle.len() != total {
       grace(
-        self.nft.remove_rules(handle, redirect.as_ref().map(|(_, r)| &r.chain)).await,
+        self.nft.remove_rules(handle, redirect.as_ref().map(|r| &r.chain)).await,
         "failed to roll back nftables rules",
       );
       return Err(Error::MissingRuleHandle);
     }
 
-    if let Some((next_hop, mut redirect)) = redirect {
-      let rtnl = self.rtnl.as_mut().unwrap();
-      let result = match rtnl.add(handle.clone(), spec, next_hop).await {
-        Ok((table, true)) => redirect.enable(table).await,
-        Ok((_, false)) => Ok(()),
+    if let Some(mut redirect) = redirect {
+      // The fallback is already live. Keep its handle even if the redirect
+      // cannot be activated until a route change or the next scan.
+      let result = match self.connect_rtnl() {
+        Ok(()) => redirect.refresh(self.rtnl.as_mut().unwrap()).await,
         Err(error) => Err(error),
       };
-      self.redirects.insert(handle.clone(), redirect);
       if let Err(error) = result {
-        self.remove(&handle).await;
-        return Err(error);
+        log::warn!("failed to activate redirect for {spec}, keeping fallback actions: {error}");
       }
+      self.redirects.insert(handle.clone(), redirect);
     }
     Ok(handle)
   }
@@ -160,27 +178,40 @@ impl Kernel for Linux {
       self.nft.remove_rules(handle.iter().copied(), chain).await,
       "failed to remove nftables rules",
     );
-    if let Some(rtnl) = &mut self.rtnl {
-      rtnl.del(handle).await;
-      if rtnl.is_empty() {
-        self.rtnl = None;
-      }
+    if let (Some(rtnl), Some(redirect)) = (&mut self.rtnl, redirect) {
+      rtnl.del(redirect.route).await;
+    }
+    if self.redirects.is_empty() {
+      self.rtnl = None;
+      self.retry_at = None;
     }
   }
 
   async fn next_event(&mut self) -> KernelEvent {
     match &mut self.rtnl {
       Some(rtnl) => rtnl.next_event().await,
-      None => pending().await,
+      None => match self.retry_at {
+        Some(deadline) => {
+          sleep_until(deadline).await;
+          KernelEvent::Rescan
+        }
+        None => pending().await,
+      },
     }
   }
 
   async fn process(&mut self, event: KernelEvent) -> Result<()> {
-    let Some(rtnl) = &mut self.rtnl else { return Ok(()) };
+    if self.redirects.is_empty() {
+      return Ok(());
+    }
+    self.connect_rtnl()?;
+    let rtnl = self.rtnl.as_mut().unwrap();
     let mut first_error = None;
-    for id in rtnl.affected(event) {
-      let redirect = self.redirects.get_mut(&id).expect("missing action chain");
-      if let Err(error) = redirect.refresh(rtnl, &id).await {
+    for (id, redirect) in &mut self.redirects {
+      if !redirect.route.affected(event) {
+        continue;
+      }
+      if let Err(error) = redirect.refresh(rtnl).await {
         if first_error.is_none() {
           first_error = Some(error);
         } else {
