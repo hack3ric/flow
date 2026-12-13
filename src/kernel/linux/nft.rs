@@ -5,9 +5,7 @@ use crate::net::{Afi, IpPrefix};
 use crate::util::{Intersect, TruthTable, grace};
 use nftables::batch::Batch;
 use nftables::expr::Expression::{Number, String as Str};
-use nftables::helper::{
-  DEFAULT_NFT, NftablesError, apply_ruleset_async, apply_ruleset_raw_async, get_current_ruleset_raw_async,
-};
+use nftables::helper::{DEFAULT_NFT, NftablesError, apply_ruleset_async, apply_ruleset_raw_async};
 use nftables::schema::{NfCmd, NfListObject};
 use nftables::{expr, schema, stmt, types};
 use serde::{Deserialize, Serialize};
@@ -22,41 +20,44 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Nftables {
+  family: types::NfFamily,
   table: Cow<'static, str>,
   chain: Cow<'static, str>,
 }
 
 impl Nftables {
-  pub async fn new(
-    table: impl Into<Cow<'static, str>>,
-    chain: impl Into<Cow<'static, str>>,
+  pub(super) async fn new_pair(
+    table: Cow<'static, str>,
+    chain: Cow<'static, str>,
     hooked: bool,
     priority: i32,
-  ) -> Result<Self> {
-    let table = table.into();
-    let chain = chain.into();
+  ) -> Result<(Self, Self)> {
     let mut batch = Batch::new();
-    batch.add(schema::NfListObject::Table(schema::Table {
-      family: types::NfFamily::INet,
-      name: table.clone(),
-      ..Default::default()
-    }));
-    batch.add(schema::NfListObject::Chain(schema::Chain {
-      family: types::NfFamily::INet,
-      table: table.clone(),
-      name: chain.clone(),
-      _type: hooked.then_some(types::NfChainType::Filter),
-      hook: hooked.then_some(types::NfHook::Input),
-      prio: hooked.then_some(priority),
-      ..Default::default()
-    }));
+    let mut add = |family| {
+      batch.add(NfListObject::Table(schema::Table {
+        family,
+        name: table.clone(),
+        ..Default::default()
+      }));
+      batch.add(NfListObject::Chain(schema::Chain {
+        family,
+        table: table.clone(),
+        name: chain.clone(),
+        _type: hooked.then_some(types::NfChainType::Filter),
+        hook: hooked.then_some(types::NfHook::Input),
+        prio: hooked.then_some(priority),
+        ..Default::default()
+      }));
+      Self { family, table: table.clone(), chain: chain.clone() }
+    };
+    let pair = (add(types::NfFamily::IP), add(types::NfFamily::IP6));
     apply_ruleset_async(&batch.to_nftables()).await?;
-    Ok(Self { table, chain })
+    Ok(pair)
   }
 
   fn chain_object(&self) -> NfListObject<'static> {
     NfListObject::Chain(schema::Chain {
-      family: types::NfFamily::INet,
+      family: self.family,
       table: self.table.clone(),
       name: self.chain.clone(),
       ..Default::default()
@@ -67,7 +68,7 @@ impl Nftables {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let id = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
     let chain = format!("flow_{}_{}", std::process::id(), id);
-    let actions = Self { table: self.table.clone(), chain: chain.into() };
+    let actions = Self { family: self.family, table: self.table.clone(), chain: chain.into() };
     batch.add_cmd(NfCmd::Create(actions.chain_object()));
     actions
   }
@@ -78,7 +79,7 @@ impl Nftables {
 
   pub(super) fn rule(&self, expr: Vec<stmt::Statement<'static>>, handle: Option<u32>) -> NfListObject<'static> {
     NfListObject::Rule(schema::Rule {
-      family: types::NfFamily::INet,
+      family: self.family,
       table: self.table.clone(),
       chain: self.chain.clone(),
       expr: expr.into(),
@@ -133,12 +134,6 @@ impl Nftables {
     Ok(apply_ruleset_async(&batch.to_nftables()).await?)
   }
 
-  #[expect(unused)]
-  pub async fn get_current_ruleset_raw(&self) -> Result<String> {
-    let args = ["-n", "-s", "list", "chain", "inet", &self.table, &self.chain];
-    Ok(get_current_ruleset_raw_async(DEFAULT_NFT, args).await?)
-  }
-
   pub async fn terminate(self, actions: impl ExactSizeIterator<Item = (BTreeSet<u32>, Self)>) {
     // An external jump may keep the main chain busy. Its deletion must
     // not roll back the removal of our redirects.
@@ -187,14 +182,9 @@ impl Flowspec {
       _ => return Err(Error::MatchNothing),
     };
 
-    let first = make_match(
-      stmt::Operator::EQ,
-      make_meta(expr::MetaKey::Nfproto),
-      Str(if self.afi() == Afi::Ipv4 { "ipv4" } else { "ipv6" }.into()),
-    );
-    let result = Some(Ok(smallvec_inline![smallvec_inline![first]]))
-      .into_iter()
-      .chain(self.components().map(move |x| x.to_nft_stmts(self.afi(), transport)))
+    let result = self
+      .components()
+      .map(move |x| x.to_nft_stmts(self.afi(), transport))
       .filter(|x| x.is_err() || x.as_ref().is_ok_and(|y| !y.is_empty()));
     Ok(result)
   }

@@ -4,6 +4,7 @@ use super::rtnl::{RouteEntry, RtNetlink, RtNetlinkArgs};
 use super::{Error, Kernel, KernelEvent, Result};
 use crate::bgp::flow::Flowspec;
 use crate::bgp::route::RouteInfo;
+use crate::net::Afi;
 use crate::util::grace;
 use clap::Args;
 use itertools::Itertools;
@@ -19,14 +20,22 @@ use tokio::time::{Instant, sleep_until};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Linux {
-  nft: Nftables,
+  nft4: Nftables,
+  nft6: Nftables,
   #[serde(skip)]
   rtnl: Option<Box<RtNetlink>>,
   #[serde(skip)]
   retry_at: Option<Instant>,
   rtnl_args: RtNetlinkArgs,
   #[serde(skip)]
-  redirects: BTreeMap<BTreeSet<u32>, Redirect>,
+  redirects: BTreeMap<LinuxHandle, Redirect>,
+}
+
+// nftables assigns handles within a table, so the two families can share IDs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LinuxHandle {
+  pub(crate) afi: Afi,
+  pub(crate) rules: BTreeSet<u32>,
 }
 
 #[derive(Debug)]
@@ -70,6 +79,13 @@ impl Redirect {
 }
 
 impl Linux {
+  fn nft(&self, afi: Afi) -> &Nftables {
+    match afi {
+      Afi::Ipv4 => &self.nft4,
+      Afi::Ipv6 => &self.nft6,
+    }
+  }
+
   fn connect_rtnl(&mut self) -> Result<()> {
     if self.rtnl.is_none() {
       let conn = RtNetlink::new(self.rtnl_args.clone()).inspect_err(|_| {
@@ -88,8 +104,10 @@ impl Linux {
 
   pub async fn new(args: KernelArgs) -> Result<Self> {
     let KernelArgs { table, chain, hooked, hook_priority, rtnl } = args;
+    let (nft4, nft6) = Nftables::new_pair(table, chain, hooked, hook_priority).await?;
     Ok(Self {
-      nft: Nftables::new(table, chain, hooked, hook_priority).await?,
+      nft4,
+      nft6,
       rtnl: None,
       retry_at: None,
       rtnl_args: rtnl,
@@ -99,7 +117,7 @@ impl Linux {
 }
 
 impl Kernel for Linux {
-  type Handle = BTreeSet<u32>;
+  type Handle = LinuxHandle;
 
   async fn apply(
     &mut self,
@@ -107,10 +125,13 @@ impl Kernel for Linux {
     before: Option<&Self::Handle>,
     info: &RouteInfo<'_>,
   ) -> Result<Self::Handle> {
+    let afi = spec.afi();
+    let nft = self.nft(afi);
+    let before = before.filter(|h| h.afi == afi).and_then(|h| h.rules.first().copied());
     let mut batch = Batch::new();
-    let (mut actions, target) = info.to_nft_stmts(spec.afi());
+    let (mut actions, target) = info.to_nft_stmts(afi);
     let redirect = target.map(|target| {
-      let chain = self.nft.action_chain(&mut batch);
+      let chain = nft.action_chain(&mut batch);
       for block in actions.drain(..) {
         batch.add(chain.rule(block.into_vec(), None));
       }
@@ -142,15 +163,15 @@ impl Kernel for Linux {
 
     for stmts in rules {
       if let Some(before) = before {
-        batch.add_cmd(NfCmd::Insert(self.nft.rule(stmts, before.first().copied())));
+        batch.add_cmd(NfCmd::Insert(nft.rule(stmts, Some(before))));
       } else {
-        batch.add(self.nft.rule(stmts, None));
+        batch.add(nft.rule(stmts, None));
       }
     }
-    let handle = self.nft.install(batch).await?;
-    if handle.len() != total {
+    let handle = LinuxHandle { afi, rules: nft.install(batch).await? };
+    if handle.rules.len() != total {
       grace(
-        self.nft.remove_rules(handle, redirect.as_ref().map(|r| &r.chain)).await,
+        nft.remove_rules(handle.rules, redirect.as_ref().map(|r| &r.chain)).await,
         "failed to roll back nftables rules",
       );
       return Err(Error::MissingRuleHandle);
@@ -175,7 +196,7 @@ impl Kernel for Linux {
     let redirect = self.redirects.remove(handle);
     let chain = redirect.as_ref().map(|r| &r.chain);
     grace(
-      self.nft.remove_rules(handle.iter().copied(), chain).await,
+      self.nft(handle.afi).remove_rules(handle.rules.iter().copied(), chain).await,
       "failed to remove nftables rules",
     );
     if let (Some(rtnl), Some(redirect)) = (&mut self.rtnl, redirect) {
@@ -223,10 +244,17 @@ impl Kernel for Linux {
   }
 
   async fn terminate(self) {
-    self
-      .nft
-      .terminate(self.redirects.into_iter().map(|(id, r)| (id, r.chain)))
-      .await;
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for (id, redirect) in self.redirects {
+      let actions = match id.afi {
+        Afi::Ipv4 => &mut v4,
+        Afi::Ipv6 => &mut v6,
+      };
+      actions.push((id.rules, redirect.chain));
+    }
+    self.nft4.terminate(v4.into_iter()).await;
+    self.nft6.terminate(v6.into_iter()).await;
     if let Some(rtnl) = self.rtnl {
       rtnl.terminate().await;
     }
@@ -235,22 +263,22 @@ impl Kernel for Linux {
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
 pub struct KernelArgs {
-  /// nftables table name.
+  /// Table name shared by the ip and ip6 nftables families.
   ///
-  /// The table WILL NOT be automatically deleted when the program exits.
+  /// Both tables remain when the program exits.
   #[arg(long, default_value_t = Cow::Borrowed("flowspecs"))]
   pub table: Cow<'static, str>,
 
-  /// nftables chain name.
+  /// Chain name used in each family.
   ///
-  /// The chain WILL be automatically deleted when the program exits.
+  /// Flow removes both chains when the program exits.
   #[arg(long, default_value_t = Cow::Borrowed("flowspecs"))]
   pub chain: Cow<'static, str>,
 
-  /// Attach flowspec rules to nftables input hook.
+  /// Attach both chains to the nftables input hook.
   ///
-  /// If not set, the nftables rule must be `jump`ed or `goto`ed from a base
-  /// (hooked) chain in the same table to take effect.
+  /// Otherwise, jump or goto each chain from a base chain in the same
+  /// family and table.
   #[arg(long)]
   pub hooked: bool,
 
