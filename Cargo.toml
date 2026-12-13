@@ -19,6 +19,8 @@ into firewall rules and kernel routing tables.
 """
 maintainer-scripts = "debian/"
 assets = [
+  ["target/release/flow", "usr/bin/flow", "0755"],
+  ["flow.conf", "etc/flow.conf", "0644"],
   [
     "install/flow.service",
     "usr/lib/systemd/system/",

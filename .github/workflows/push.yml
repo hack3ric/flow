@@ -93,6 +93,11 @@ jobs:
         run: cargo binstall cargo-deb
       - name: Build .deb
         run: cargo deb --verbose
+      - name: Verify packaged executable and configuration
+        run: |
+          dpkg-deb --extract target/debian/flow_*.deb "$RUNNER_TEMP/flow-deb"
+          "$RUNNER_TEMP/flow-deb/usr/bin/flow" --help
+          cmp flow.conf "$RUNNER_TEMP/flow-deb/etc/flow.conf"
       - name: Upload .deb
         uses: actions/upload-artifact@v4
         with:
