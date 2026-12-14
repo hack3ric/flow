@@ -1,18 +1,19 @@
-use super::{Error, KernelEvent, Result};
+use super::{KernelEvent, Result};
 use crate::net::{Afi, IpPrefix};
 use crate::util::grace;
 use clap::Args;
 use futures::channel::mpsc::UnboundedReceiver;
-use futures::{StreamExt, TryStreamExt};
-use libc::{EACCES, EEXIST, EHOSTUNREACH, EINVAL, ENETUNREACH};
+use futures::{Stream, StreamExt};
+use libc::{EACCES, EEXIST, EHOSTUNREACH, EINVAL, ENETUNREACH, ENOENT, ESRCH};
 use log::{debug, trace};
 use rtnetlink::Error::NetlinkError;
-use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
+use rtnetlink::packet_core::{NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
 use rtnetlink::packet_route::link::LinkFlags;
 use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteType, RouteVia};
-use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
+use rtnetlink::packet_route::rule::RuleAction;
 use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
-use rtnetlink::{Handle, IpVersion, MulticastGroup, RouteMessageBuilder, RuleAddRequest};
+use rtnetlink::sys::AsyncSocket;
+use rtnetlink::{Handle, MulticastGroup, RouteMessageBuilder, RuleAddRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -20,11 +21,6 @@ use std::net::IpAddr;
 use std::time::Duration;
 use tokio::select;
 use tokio::time::{Interval, interval};
-
-enum RuleState {
-  Unrestricted(RuleMessage),
-  Restricted,
-}
 
 #[derive(Debug)]
 pub struct RtNetlink {
@@ -35,6 +31,8 @@ pub struct RtNetlink {
   timer: Interval,
   #[cfg(test)]
   pub(crate) invalid_oif_once: bool,
+  #[cfg(test)]
+  pub(crate) invalid_v6_rule_once: std::cell::Cell<bool>,
 }
 
 impl RtNetlink {
@@ -43,7 +41,13 @@ impl RtNetlink {
     // Multicast notifications can carry the same sequence number as an
     // outstanding lookup. Keep them off the request socket.
     let (monitor, _, msgs) = rtnetlink::new_multicast_connection(&[Link, Ipv4Route, Ipv6Route, Ipv4Rule, Ipv6Rule])?;
-    let (conn, handle, _) = rtnetlink::new_connection()?;
+    let (mut conn, handle, _) = rtnetlink::new_connection()?;
+    // Ask the kernel to filter table dumps so allocating a table doesn't
+    // require reading the entire routing database.
+    if let Err(error) = conn.socket_mut().socket_mut().set_netlink_get_strict_chk(true) {
+      debug!("kernel route filtering unavailable, filtering dumps locally: {error}");
+    }
+    conn.set_forward_done(true);
     let scan_time = args.route_scan_time;
     tokio::spawn(monitor);
     tokio::spawn(conn);
@@ -56,40 +60,60 @@ impl RtNetlink {
       timer: interval(Duration::from_secs(scan_time)),
       #[cfg(test)]
       invalid_oif_once: false,
+      #[cfg(test)]
+      invalid_v6_rule_once: Default::default(),
     })
   }
 
-  fn rule_add(&self, table_id: u32) -> RuleAddRequest {
-    (self.handle.rule().add())
-      .fw_mark(table_id)
+  fn rule_add(&self, afi: Afi, table: u32) -> RuleAddRequest {
+    let mut rule = self
+      .handle
+      .rule()
+      .add()
+      .fw_mark(table)
       .action(RuleAction::ToTable)
-      .table_id(table_id)
-      .priority(self.args.rt_rule_priority)
+      .table_id(table)
+      .priority(self.args.rt_rule_priority);
+    rule.message_mut().header.family = address_family(afi);
+    rule
+  }
+
+  async fn create_rule(&self, afi: Afi, table: u32) -> Result<(), rtnetlink::Error> {
+    let rule = self.rule_add(afi, table);
+    #[cfg(test)]
+    let rule = if afi == Afi::Ipv6 && self.invalid_v6_rule_once.replace(false) {
+      // A goto action without a destination priority is invalid.
+      rule.action(RuleAction::Goto)
+    } else {
+      rule
+    };
+    rule.execute().await
+  }
+
+  // Only a table we already initialized can assume EEXIST means success.
+  async fn install_rule(&self, afi: Afi, table: u32) -> Result<()> {
+    match self.create_rule(afi, table).await {
+      Ok(()) => Ok(()),
+      Err(NetlinkError(e)) if e.raw_code() == -EEXIST => Ok(()),
+      Err(error) => Err(error.into()),
+    }
   }
 
   async fn add(&mut self, prefix: IpPrefix, attrs: Option<&[RouteAttribute]>) -> Result<u32> {
     let table_id = self.next_table_for(prefix);
     let new_table = !self.rules.contains_key(&table_id);
     if new_table {
-      for version in [IpVersion::V4, IpVersion::V6] {
-        if matches!(
-          self.rule_states(version).await?.get(&table_id),
-          Some(RuleState::Restricted)
-        ) {
-          return Err(Error::PolicyRuleConflict(table_id));
-        }
-      }
-      // Install in order so a partial failure only rolls back our own rule.
-      self.rule_add(table_id).v4().execute().await?;
-      if let Err(error) = self.rule_add(table_id).v6().execute().await {
-        self.del_rules_for(&[table_id], IpVersion::V4).await;
+      self.clear_table(table_id).await?;
+      self.create_rule(Afi::Ipv4, table_id).await?;
+      if let Err(error) = self.create_rule(Afi::Ipv6, table_id).await {
+        self.del_rule(Afi::Ipv4, table_id).await;
         return Err(error.into());
       }
     }
 
     if let Err(error) = self.install(prefix, table_id, attrs).await {
       if new_table {
-        self.del_rules(&[table_id]).await;
+        self.del_rules(table_id).await;
       }
       return Err(error);
     }
@@ -106,29 +130,14 @@ impl RtNetlink {
       return Ok(());
     }
     let mut first_error = None;
-    for (afi, version) in [(Afi::Ipv4, IpVersion::V4), (Afi::Ipv6, IpVersion::V6)] {
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
       match event {
         KernelEvent::Rescan => {}
         KernelEvent::RuleChanged(prefix) if prefix.afi() == afi => {}
         _ => continue,
       }
-      let states = match self.rule_states(version.clone()).await {
-        Ok(states) => states,
-        Err(error) => {
-          first_error.get_or_insert(error);
-          continue;
-        }
-      };
       for &table in self.rules.keys() {
-        match states.get(&table) {
-          Some(RuleState::Unrestricted(_)) => continue,
-          Some(RuleState::Restricted) => {
-            first_error.get_or_insert(Error::PolicyRuleConflict(table));
-            continue;
-          }
-          None => {}
-        }
-        if let Err(error) = self.restore_missing_rule(version.clone(), table).await {
+        if let Err(error) = self.install_rule(afi, table).await {
           first_error.get_or_insert(error);
         }
       }
@@ -136,72 +145,62 @@ impl RtNetlink {
     first_error.map_or(Ok(()), Err)
   }
 
-  pub(super) async fn restore_missing_rule(&self, version: IpVersion, table: u32) -> Result<()> {
-    let rule = self.rule_add(table);
-    let result = match version {
-      IpVersion::V4 => rule.v4().execute().await,
-      IpVersion::V6 => rule.v6().execute().await,
-    };
-    match result {
-      Ok(()) => debug!("restored {version:?} policy rule for table {table}"),
-      // A competing writer may have added a restricted rule since the dump.
-      Err(NetlinkError(e)) if e.raw_code() == -EEXIST => {
-        if !matches!(
-          self.rule_states(version).await?.get(&table),
-          Some(RuleState::Unrestricted(_))
-        ) {
-          return Err(NetlinkError(e).into());
+  // A previous instance may have exited without removing its routes.
+  // A stale, more-specific prefix would override a newly installed redirect.
+  async fn clear_table(&self, table_id: u32) -> Result<()> {
+    if matches!(table_id, 0 | 253..=255) {
+      return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot clear a built-in routing table").into());
+    }
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+      // Linux ignores omitted selectors on deletion. Remove every variant
+      // with our priority, mark and table before installing unrestricted rules.
+      while self.delete_matching_rule(afi, table_id).await? {}
+      let mut request = RouteMessage::default();
+      request.header.address_family = address_family(afi);
+      request.attributes.push(RouteAttribute::Table(table_id));
+      let mut request = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(request));
+      request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+      let mut handle = self.handle.clone();
+      let routes = Self::collect_routes(table_id, handle.request(request)?).await?;
+      for route in routes {
+        match self.handle.route().del(route).execute().await {
+          Ok(()) => {}
+          Err(NetlinkError(e)) if matches!(-e.raw_code(), ENOENT | ESRCH) => {}
+          Err(error) => return Err(error.into()),
         }
       }
-      Err(error) => return Err(error.into()),
     }
     Ok(())
   }
 
-  // Linux deletes the first matching rule, treating omitted selectors as
-  // wildcards. Never install behind a restricted rule or delete through it.
-  async fn rule_states(&self, version: IpVersion) -> Result<BTreeMap<u32, RuleState>> {
-    let mut states = BTreeMap::new();
-    let mut rules = self.handle.rule().get(version).execute();
-    while let Some(rule) = rules.try_next().await? {
-      if let Some((table, state)) = self.rule_state(rule) {
-        states.entry(table).or_insert(state);
+  // The high-level dump streams hide NLMSG_DONE and NLM_F_DUMP_INTR.
+  async fn collect_routes(
+    table_id: u32,
+    mut replies: impl Stream<Item = NetlinkMessage<RouteNetlinkMessage>> + Unpin,
+  ) -> Result<Vec<RouteMessage>> {
+    use NetlinkPayload::*;
+    let mut routes = Vec::new();
+    let mut interrupted = false;
+    while let Some(reply) = replies.next().await {
+      interrupted |= reply.header.flags & NLM_F_DUMP_INTR != 0;
+      match reply.payload {
+        InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
+          // Also filter locally when the kernel ignores the table selector.
+          if route_table(&route) == table_id {
+            routes.push(route);
+          }
+        }
+        Done(_) if interrupted => break,
+        Done(done) if done.code == 0 => return Ok(routes),
+        // A filtered dump can report ENOENT when the table doesn't exist.
+        Done(done) if done.code == -ENOENT && routes.is_empty() => return Ok(routes),
+        Error(e) if e.raw_code() == -ENOENT && routes.is_empty() && !interrupted => return Ok(routes),
+        Done(done) => return Err(io::Error::from_raw_os_error(-done.code).into()),
+        Error(error) => return Err(NetlinkError(error).into()),
+        _ => return Err(rtnetlink::Error::UnexpectedMessage(reply).into()),
       }
     }
-    Ok(states)
-  }
-
-  fn rule_state(&self, rule: RuleMessage) -> Option<(u32, RuleState)> {
-    use RuleAttribute::*;
-    let header = &rule.header;
-    if header.action != RuleAction::ToTable {
-      return None;
-    }
-    let mut restricted = header.tos != 0 || !header.flags.is_empty() || header.src_len != 0 || header.dst_len != 0;
-    let mut table = u32::from(header.table);
-    let mut mark = None;
-    let mut priority = 0;
-    for attr in &rule.attributes {
-      match *attr {
-        Table(id) => table = id,
-        FwMark(value) => mark = Some(value),
-        Priority(value) => priority = value,
-        FwMask(u32::MAX) | SuppressPrefixLen(u32::MAX) | Protocol(_) => {}
-        // A rule with additional selectors cannot cover every marked packet.
-        _ => restricted = true,
-      }
-    }
-    if mark != Some(table) || priority != self.args.rt_rule_priority {
-      return None;
-    }
-    Some((
-      table,
-      if restricted {
-        RuleState::Restricted
-      } else {
-        RuleState::Unrestricted(rule)
-      },
-    ))
+    Err(io::Error::new(io::ErrorKind::Interrupted, "incomplete netlink dump").into())
   }
 
   async fn install(&mut self, prefix: IpPrefix, table_id: u32, attrs: Option<&[RouteAttribute]>) -> Result<()> {
@@ -260,7 +259,7 @@ impl RtNetlink {
     prefixes.remove(&prefix);
     if prefixes.is_empty() {
       self.rules.remove(&table_id);
-      self.del_rules(&[table_id]).await;
+      self.del_rules(table_id).await;
     }
   }
 
@@ -276,27 +275,24 @@ impl RtNetlink {
     }
   }
 
-  async fn del_rules(&self, tables: &[u32]) {
-    for version in [IpVersion::V4, IpVersion::V6] {
-      self.del_rules_for(tables, version).await;
+  async fn del_rules(&self, table: u32) {
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+      self.del_rule(afi, table).await;
     }
   }
 
-  async fn del_rules_for(&self, tables: &[u32], version: IpVersion) {
-    let mut states = match self.rule_states(version.clone()).await {
-      Ok(states) => states,
-      Err(error) => {
-        log::warn!("failed to check {version:?} rules before deletion: {error}");
-        return;
-      }
-    };
-    for table in tables {
-      if let Some(RuleState::Unrestricted(rule)) = states.remove(table) {
-        grace(
-          self.handle.rule().del(rule).execute().await,
-          &format!("failed to delete {version:?} rule for table {table}"),
-        );
-      }
+  async fn del_rule(&self, afi: Afi, table: u32) {
+    if let Err(error) = self.delete_matching_rule(afi, table).await {
+      log::warn!("failed to delete {afi} rule for table {table}: {error}");
+    }
+  }
+
+  async fn delete_matching_rule(&self, afi: Afi, table: u32) -> Result<bool> {
+    let rule = self.rule_add(afi, table).message_mut().clone();
+    match self.handle.rule().del(rule).execute().await {
+      Ok(()) => Ok(true),
+      Err(NetlinkError(e)) if matches!(-e.raw_code(), ENOENT | ESRCH) => Ok(false),
+      Err(error) => Err(error.into()),
     }
   }
 
@@ -345,10 +341,7 @@ impl RtNetlink {
             DelLink(_) => KernelEvent::Rescan,
             NewRoute(msg) => KernelEvent::RouteChanged(route_msg_dst_prefix(msg)),
             DelRoute(msg) => {
-              let table_id = msg.attributes.iter().find_map(|attr| match attr {
-                RouteAttribute::Table(id) => Some(*id),
-                _ => None,
-              }).unwrap_or(u32::from(msg.header.table));
+              let table_id = route_table(&msg);
               KernelEvent::RouteDeleted { table_id, prefix: route_msg_dst_prefix(msg) }
             }
             NewRule(msg) | DelRule(msg) => KernelEvent::RuleChanged(af_to_wildcard(msg.header.family)),
@@ -421,10 +414,14 @@ impl RtNetlink {
     {
       return Ok(None);
     }
-    let msg = RouteMessageBuilder::<IpAddr>::new()
-      .destination_prefix(ip, if ip.is_ipv4() { 32 } else { 128 })
-      .expect("destination prefix should be valid")
-      .build();
+    let mut msg = RouteMessage::default();
+    msg.header.address_family = if ip.is_ipv4() {
+      AddressFamily::Inet
+    } else {
+      AddressFamily::Inet6
+    };
+    msg.header.destination_prefix_length = if ip.is_ipv4() { 32 } else { 128 };
+    msg.attributes.push(RouteAttribute::Destination(ip.into()));
     match self.handle.route().get(msg).execute().next().await {
       Some(Ok(rt)) if rt.header.kind == RouteType::Unicast => Ok(Some(rt)),
       None | Some(Ok(_)) => Ok(None),
@@ -464,15 +461,31 @@ impl RtNetlink {
   }
 
   pub async fn terminate(self) {
-    if !self.rules.is_empty() {
-      self.del_rules(&self.rules.keys().copied().collect::<Vec<_>>()).await;
-    }
     for (table_id, prefixes) in &self.rules {
+      self.del_rules(*table_id).await;
       for prefix in prefixes {
         self.del_route(*table_id, *prefix).await;
       }
     }
   }
+}
+
+fn address_family(afi: Afi) -> AddressFamily {
+  match afi {
+    Afi::Ipv4 => AddressFamily::Inet,
+    Afi::Ipv6 => AddressFamily::Inet6,
+  }
+}
+
+fn route_table(msg: &RouteMessage) -> u32 {
+  msg
+    .attributes
+    .iter()
+    .find_map(|attr| match attr {
+      RouteAttribute::Table(id) => Some(*id),
+      _ => None,
+    })
+    .unwrap_or(u32::from(msg.header.table))
 }
 
 #[derive(Debug, Clone)]
@@ -517,11 +530,34 @@ pub struct RtNetlinkArgs {
 
   /// Initial routing table ID.
   ///
-  /// Table IDs are also used as fwmarks.
+  /// Reserve the tables Flow allocates from this ID onward and the
+  /// corresponding fwmarks exclusively for Flow. Flow clears both families
+  /// before allocating a table. IDs 0 and 253 through 255 are reserved.
   #[arg(long, value_name = "ID", default_value_t = 0xffff0000)]
   pub init_table_id: u32, // TODO: specify table range
 
   /// Route rule priority as shown in `ip rule`.
+  ///
+  /// Flow owns the IPv4 and IPv6 rules at this priority whose fwmark
+  /// and lookup table both equal an allocated table ID.
   #[arg(long, value_name = "PRIO", default_value_t = 100)]
   pub rt_rule_priority: u32,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use futures::stream;
+
+  #[tokio::test]
+  async fn test_incomplete_dump_discards_partial_results() {
+    let route = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(RouteMessage::default()));
+    let mut interrupted = route.clone();
+    interrupted.header.flags |= NLM_F_DUMP_INTR;
+    let done = NetlinkMessage::new(Default::default(), NetlinkPayload::Done(Default::default()));
+    for replies in [vec![route], vec![interrupted, done]] {
+      let result = RtNetlink::collect_routes(0, stream::iter(replies)).await;
+      assert!(result.is_err());
+    }
+  }
 }

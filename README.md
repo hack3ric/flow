@@ -47,6 +47,8 @@ Allow only local AS (IBGP) and IPv6 loopback incoming IP for peer, and change li
 
 By default, Flow creates regular chains in the `ip` and `ip6` families for you to attach manually. Reserve both configured chains for Flow. It flushes their rules at startup, preserving jumps to them from other chains. Use `--hooked` to attach both chains to `prerouting` so Redirect-to-IP can mark packets before the routing decision. The default `--hook-priority` is `-150` (mangle), before destination NAT.
 
+For redirects, reserve the routing tables Flow allocates starting at `--init-table-id` (default `0xffff0000`) and their matching packet marks exclusively for Flow. Before allocating a table, Flow clears its IPv4 and IPv6 routes, including any left after an unclean shutdown. Flow owns the IPv4 and IPv6 policy rules at `--rt-rule-priority` (default `100`) whose mark and lookup table both equal an allocated table ID. On allocation, Flow replaces any rules with that identity with one unrestricted rule per family.
+
 The configuration options can be stored in a file and passed directly to Flow using the `-f` option:
 
 ```console

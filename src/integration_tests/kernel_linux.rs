@@ -30,7 +30,6 @@ use rand::Rng;
 use rand::distr::Alphanumeric;
 use rtnetlink::Error::NetlinkError;
 use rtnetlink::packet_route::route::{RouteAttribute, RouteHeader, RouteScope, RouteType, RouteVia};
-use rtnetlink::packet_route::rule::RuleAttribute;
 use rtnetlink::{IpVersion, LinkMessageBuilder, LinkUnspec, RouteMessageBuilder};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -1586,21 +1585,8 @@ async fn test_ipv4_redirect_via_ipv6_gateway() -> anyhow::Result<()> {
   let rule = make_ip_rule_mark(IpVersion::V4, 100, table_id, table_id);
   handle.rule().del(rule.clone()).execute().await?;
 
-  // Simulate a conflicting writer between the rule dump and the add.
-  let mut add = handle.rule().add().v4();
-  *add.message_mut() = rule.clone();
-  let mut add = add.destination_prefix("10.0.0.0".parse()?, 8);
-  let restricted = add.message_mut().clone();
-  add.execute().await?;
-  assert!(matches!(
-    kernel.restore_missing_rule(IpVersion::V4, table_id).await,
-    Err(KernelError::RtNetlink(NetlinkError(e))) if e.raw_code() == -libc::EEXIST
-  ));
-  handle.rule().del(restricted).execute().await?;
   process_until(&mut kernel, KernelEvent::RuleChanged(IpPrefix::V4_ALL)).await?;
   assert!(get_ip_rule(&handle, IpVersion::V4).await?.contains(&rule));
-  // A concurrent restoration of the unrestricted rule is harmless.
-  kernel.restore_missing_rule(IpVersion::V4, table_id).await?;
   assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
   assert_eq!(table_rules(Ipv4, &name).await?, rules);
 
@@ -1736,37 +1722,69 @@ async fn test_failed_route_preserves_table_reuse() -> anyhow::Result<()> {
 }
 
 #[apply(test_local!)]
-async fn test_policy_rule_interface_collision() -> anyhow::Result<()> {
+async fn test_reset_existing_redirect_table() -> anyhow::Result<()> {
   let table_id = 0xffff0190;
-  let (mut kernel, handle, _) = redirect_kernel(table_id).await?;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
   let link = create_dummy_link(&handle, "fd23::1/64".parse()?).await?;
+  // An exclusive add can report EEXIST even for inverted or restricted
+  // rules. Neither is sufficient for forwarding all marked packets.
+  let v4 = make_ip_rule_mark(IpVersion::V4, 100, table_id, table_id);
+  let v6 = make_ip_rule_mark(IpVersion::V6, 100, table_id, table_id);
+  let mut inverted = v4.clone();
+  inverted.header.flags = rtnetlink::packet_route::rule::RuleFlags::Invert;
+  let mut add = handle.rule().add().v4();
+  *add.message_mut() = inverted.clone();
+  add.execute().await?;
+  let mut add = handle.rule().add().v6();
+  *add.message_mut() = v6.clone();
+  add.destination_prefix("2001:db8:99::".parse()?, 48).execute().await?;
+  let other = make_ip_rule_mark(IpVersion::V6, 101, table_id, table_id);
+  let mut add = handle.rule().add().v6();
+  *add.message_mut() = other.clone();
+  add.execute().await?;
+
+  // An unclean shutdown can leave more-specific routes in both families.
+  let stale = RouteMessageBuilder::<Ipv6Addr>::new()
+    .table_id(table_id)
+    .destination_prefix("2001:db8:23:1::".parse()?, 64)
+    .output_interface(link)
+    .gateway("fd23::3".parse()?)
+    .build();
+  handle.route().add(stale).execute().await?;
+  let stale = RouteMessageBuilder::<Ipv4Addr>::new()
+    .table_id(table_id)
+    .destination_prefix("192.0.2.0".parse()?, 24)
+    .kind(RouteType::Throw)
+    .build();
+  handle.route().add(stale).execute().await?;
+
   let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:23::/48".parse()?, 0))?;
   let info = redirect_to("fd23::2".parse()?);
   let id = kernel.apply(&spec, None, &info).await?;
-
-  let rule = make_ip_rule_mark(IpVersion::V6, 100, table_id, table_id);
-  handle.rule().del(rule.clone()).execute().await?;
-  let mut restricted = rule.clone();
-  restricted.attributes.insert(0, RuleAttribute::Iifname("lo".into()));
-  let mut add = handle.rule().add().v6();
-  *add.message_mut() = restricted.clone();
-  add.execute().await?;
-  assert!(matches!(
-    kernel.process(KernelEvent::Rescan).await,
-    Err(KernelError::PolicyRuleConflict(table)) if table == table_id
-  ));
-  kernel.remove(&id).await;
+  let parent = get_nft_stmts(Ipv6, &name, &name).await?;
+  check_redirect(&name, &parent[0], "2001:db8:23::/48", Some(table_id), ACCEPT).await?;
+  let routes = get_ip_route(&handle, IpVersion::V6, table_id).await?;
+  assert_eq!(routes.len(), 1);
+  assert_eq!(routes[0].header.destination_prefix_length, 48);
+  assert!(get_ip_route(&handle, IpVersion::V4, table_id).await?.is_empty());
+  let rules = get_ip_rule(&handle, IpVersion::V4).await?;
+  assert!(rules.contains(&v4));
+  assert!(!rules.contains(&inverted));
   let rules = get_ip_rule(&handle, IpVersion::V6).await?;
-  assert!(!rules.contains(&rule));
-  assert!(rules.contains(&restricted));
-
-  // Reallocation must wait for the same conflict to clear.
-  let id = kernel.apply(&spec, None, &info).await?;
-  assert!(!get_ip_rule(&handle, IpVersion::V6).await?.contains(&rule));
-  handle.rule().del(restricted).execute().await?;
-  kernel.process(KernelEvent::Rescan).await?;
-  assert!(get_ip_rule(&handle, IpVersion::V6).await?.contains(&rule));
+  assert!(rules.contains(&v6));
+  assert!(rules.contains(&other));
+  assert_eq!(
+    rules
+      .iter()
+      .filter(|rule| rule
+        .attributes
+        .contains(&rtnetlink::packet_route::rule::RuleAttribute::FwMark(table_id)))
+      .count(),
+    2
+  );
   kernel.remove(&id).await;
+  assert!(!get_ip_rule(&handle, IpVersion::V6).await?.contains(&v6));
+  handle.rule().del(other).execute().await?;
   kernel.terminate().await;
   remove_link(&handle, link).await?;
   Ok(())
@@ -1776,11 +1794,7 @@ async fn test_policy_rule_interface_collision() -> anyhow::Result<()> {
 async fn test_partial_policy_rule_failure() -> anyhow::Result<()> {
   let table_id = 0xffff0020;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
-  // Force the IPv6 rule addition to fail after IPv4 has succeeded.
-  let existing = make_ip_rule_mark(IpVersion::V6, 100, table_id, table_id);
-  let mut add = handle.rule().add().v6();
-  *add.message_mut() = existing.clone();
-  add.execute().await?;
+  kernel.fail_next_ipv6_rule_install()?;
   let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:3::/48".parse()?, 0))?;
   let link = create_dummy_link(&handle, "fd12:3::1/64".parse()?).await?;
   // An unreachable copy candidate still needs to observe rule changes.
@@ -1792,22 +1806,19 @@ async fn test_partial_policy_rule_failure() -> anyhow::Result<()> {
   let id = kernel.apply(&spec, None, &info).await?;
   let parent = get_nft_stmts(Ipv6, &name, &name).await?;
   check_redirect(&name, &parent[0], "2001:db8:3::/48", None, DROP).await?;
-  // Policy notifications from rollback must not start another install.
-  kernel.process(KernelEvent::RuleChanged(IpPrefix::V6_ALL)).await?;
+  for version in [IpVersion::V4, IpVersion::V6] {
+    let rule = make_ip_rule_mark(version.clone(), 100, table_id, table_id);
+    assert!(!get_ip_rule(&handle, version).await?.contains(&rule));
+  }
+  kernel.fail_next_ipv6_rule_install()?;
   assert!(matches!(
     kernel.process(KernelEvent::Rescan).await,
-    Err(KernelError::RtNetlink(NetlinkError(e))) if e.raw_code() == -libc::EEXIST
+    Err(KernelError::RtNetlink(NetlinkError(e))) if e.raw_code() == -libc::EINVAL
   ));
   check_redirect(&name, &parent[0], "2001:db8:3::/48", None, DROP).await?;
-  let v4 = get_ip_rule(&handle, IpVersion::V4).await?;
-  let v6 = get_ip_rule(&handle, IpVersion::V6).await?;
-  assert!(!v4.contains(&make_ip_rule_mark(IpVersion::V4, 100, table_id, table_id)));
-  assert!(v6.contains(&existing));
-  handle.rule().del(existing.clone()).execute().await?;
   kernel.process(KernelEvent::Rescan).await?;
   check_redirect(&name, &parent[0], "2001:db8:3::/48", Some(table_id), DROP).await?;
   kernel.remove(&id).await;
-  assert!(!get_ip_rule(&handle, IpVersion::V6).await?.contains(&existing));
   kernel.terminate().await;
   remove_link(&handle, link).await?;
   Ok(())
@@ -1817,10 +1828,7 @@ async fn test_partial_policy_rule_failure() -> anyhow::Result<()> {
 async fn test_withdraw_pending_redirect() -> anyhow::Result<()> {
   let table_id = 0xffff00a0;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
-  let existing = make_ip_rule_mark(IpVersion::V6, 100, table_id, table_id);
-  let mut add = handle.rule().add().v6();
-  *add.message_mut() = existing.clone();
-  add.execute().await?;
+  kernel.fail_next_ipv6_rule_install()?;
   let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:9::/48".parse()?, 0))?;
   let mut info = redirect_to(Ipv6Addr::LOCALHOST);
   let drop = TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 0. };
@@ -1830,11 +1838,9 @@ async fn test_withdraw_pending_redirect() -> anyhow::Result<()> {
   check_redirect(&name, &parent[0], "2001:db8:9::/48", None, DROP).await?;
 
   kernel.remove(&id).await;
-  assert!(get_ip_rule(&handle, IpVersion::V6).await?.contains(&existing));
-  handle.rule().del(existing.clone()).execute().await?;
   kernel.process(KernelEvent::Rescan).await?;
   assert_eq!(table_rules(Ipv6, &name).await?, BTreeMap::from([(name, vec![])]));
-  assert!(!get_ip_rule(&handle, IpVersion::V6).await?.contains(&existing));
+  assert!(get_ip_route(&handle, IpVersion::V6, table_id).await?.is_empty());
   kernel.terminate().await;
   Ok(())
 }

@@ -180,8 +180,10 @@ impl Linux {
   }
 
   #[cfg(test)]
-  pub(crate) async fn restore_missing_rule(&self, version: rtnetlink::IpVersion, table: u32) -> Result<()> {
-    self.rtnl.as_ref().unwrap().restore_missing_rule(version, table).await
+  pub(crate) fn fail_next_ipv6_rule_install(&mut self) -> Result<()> {
+    self.connect_rtnl()?;
+    self.rtnl.as_ref().unwrap().invalid_v6_rule_once.set(true);
+    Ok(())
   }
 
   pub async fn new(args: KernelArgs) -> Result<Self> {
