@@ -65,13 +65,13 @@ pub enum KernelAdapter {
 
   /// Linux implementation, using nftables and rtnetlink.
   #[cfg(linux)]
-  Linux(Linux),
+  Linux(Box<Linux>),
 }
 
 impl KernelAdapter {
   #[cfg(linux)]
   pub async fn linux(args: KernelArgs) -> Result<Self> {
-    Ok(Self::Linux(Linux::new(args).await?))
+    Ok(Self::Linux(Box::new(Linux::new(args).await?)))
   }
 }
 

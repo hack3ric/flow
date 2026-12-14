@@ -31,6 +31,8 @@ pub struct Linux {
   rtnl_args: RtNetlinkArgs,
   #[serde(skip)]
   forwarding: BTreeMap<LinuxHandle, ForwardingState>,
+  #[serde(skip)]
+  withdrawals: BTreeMap<LinuxHandle, Withdrawal>,
   // Shared limits without forwarding targets need no netlink monitoring.
   #[serde(skip)]
   rate_chains: BTreeMap<LinuxHandle, Nftables>,
@@ -53,6 +55,12 @@ enum Forwarding {
 struct ActiveForwarding {
   action: Forwarding,
   rule: u32,
+}
+
+#[derive(Debug)]
+struct Withdrawal {
+  chain: Option<Nftables>,
+  route: Option<RouteEntry>,
 }
 
 #[derive(Debug)]
@@ -149,6 +157,12 @@ impl Linux {
     }
   }
 
+  async fn retry_withdrawals(&mut self) {
+    for handle in self.withdrawals.keys().cloned().collect::<Vec<_>>() {
+      self.remove(&handle).await;
+    }
+  }
+
   fn connect_rtnl(&mut self) -> Result<()> {
     if self.rtnl.is_none() {
       let conn = RtNetlink::new(self.rtnl_args.clone()).inspect_err(|_| {
@@ -180,6 +194,7 @@ impl Linux {
       retry_at: None,
       rtnl_args: rtnl,
       forwarding: BTreeMap::new(),
+      withdrawals: BTreeMap::new(),
       rate_chains: BTreeMap::new(),
     })
   }
@@ -275,21 +290,34 @@ impl Kernel for Linux {
   }
 
   async fn remove(&mut self, handle: &Self::Handle) {
-    let (chain, route) = match self.forwarding.remove(handle) {
-      Some(state) => (Some(state.chain), state.route),
-      None => (self.rate_chains.remove(handle), None),
-    };
-    grace(
-      self
-        .nft(handle.afi)
-        .remove_rules(handle.rules.iter().copied(), chain.as_ref())
-        .await,
-      "failed to remove nftables rules",
-    );
-    if let (Some(rtnl), Some(mut route)) = (&mut self.rtnl, route) {
-      rtnl.release(&mut route).await;
+    let mut withdrawal = self
+      .withdrawals
+      .remove(handle)
+      .unwrap_or_else(|| match self.forwarding.remove(handle) {
+        Some(state) => Withdrawal { chain: Some(state.chain), route: state.route },
+        None => Withdrawal { chain: self.rate_chains.remove(handle), route: None },
+      });
+    let result = self
+      .nft(handle.afi)
+      .remove_rules(handle.rules.iter().copied(), withdrawal.chain.as_ref())
+      .await;
+    if let Err(error) = result {
+      // The old mark can still match packets. Stop forwarding, but keep
+      // its prefix reserved until the nftables transaction succeeds.
+      if let (Some(rtnl), Some(route)) = (&self.rtnl, &withdrawal.route) {
+        rtnl.retire(route).await;
+      }
+      log::warn!("failed to withdraw {handle:?}, retrying on rescan: {error}");
+      self.withdrawals.insert(handle.clone(), withdrawal);
+      if self.rtnl.is_none() {
+        self.retry_at = Some(Instant::now() + Duration::from_secs(self.rtnl_args.route_scan_time));
+      }
+      return;
     }
-    if self.forwarding.is_empty() {
+    if let (Some(rtnl), Some(route)) = (&mut self.rtnl, &mut withdrawal.route) {
+      rtnl.release(route).await;
+    }
+    if self.forwarding.is_empty() && self.withdrawals.is_empty() {
       self.rtnl = None;
       self.retry_at = None;
     }
@@ -309,6 +337,9 @@ impl Kernel for Linux {
   }
 
   async fn process(&mut self, event: KernelEvent) -> Result<()> {
+    if event == KernelEvent::Rescan {
+      self.retry_withdrawals().await;
+    }
     if self.forwarding.is_empty() {
       return Ok(());
     }
@@ -327,7 +358,8 @@ impl Kernel for Linux {
     first_error.map_or(Ok(()), Err)
   }
 
-  async fn terminate(self) {
+  async fn terminate(mut self) {
+    self.retry_withdrawals().await;
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     let forwarding = self.forwarding.into_iter().map(|(id, state)| (id, state.chain));

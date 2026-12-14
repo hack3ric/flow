@@ -559,7 +559,7 @@ async fn test_shutdown_with_external_jump() -> anyhow::Result<()> {
 
   let (kernel, name) = output_kernel(0xffff0150, Ipv4, "ip daddr 127.0.0.80").await?;
   let original = table_rules(Ipv4, &name).await?;
-  let mut routes = Routes::new(KernelAdapter::Linux(kernel));
+  let mut routes = Routes::new(KernelAdapter::Linux(Box::new(kernel)));
   let spec = Flowspec::new_v4().with(Component::DstPort(Op::eq(1234).into()))?;
   let nlri = Nlri::new_flow(Ipv4, smallvec::smallvec![spec])?;
   let info = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);
@@ -768,6 +768,52 @@ async fn test_withdraw_with_missing_rule() -> anyhow::Result<()> {
   }
   assert!(get_ip_route(&handle, IpVersion::V4, table_id).await?.is_empty());
   kernel.terminate().await;
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_failed_withdrawal_reserves_mark_until_retry() -> anyhow::Result<()> {
+  let table = 0xffff01c0;
+  let (mut kernel, handle, name) = redirect_kernel(table).await?;
+  let link = create_dummy_link(&handle, "fd29::1/64".parse()?).await?;
+  let first = Flowspec::new_v6().with(Component::DstPort(Op::eq(80).into()))?;
+  let second = Flowspec::new_v6().with(Component::DstPort(Op::eq(443).into()))?;
+  let old = kernel.apply(&first, None, &redirect_to("fd29::2".parse()?)).await?;
+  let rules = table_rules(Ipv6, &name).await?;
+  let chain = action_chain(&rules[&name][0].expr);
+  assert_eq!(*rules[chain][0].expr, redirect_rule(table));
+
+  // An external reference keeps the action chain busy and rolls back
+  // the entire withdrawal, including deletion of the original jump.
+  let status = tokio::process::Command::new("nft")
+    .arg(format!(
+      "add chain ip6 {name} pin; add rule ip6 {name} pin jump {chain}"
+    ))
+    .status()
+    .await?;
+  assert!(status.success());
+  kernel.remove(&old).await;
+  assert_eq!(table_rules(Ipv6, &name).await?[&name], rules[&name]);
+  assert!(get_ip_route(&handle, IpVersion::V6, table).await?.is_empty());
+
+  let new = kernel.apply(&second, None, &redirect_to("fd29::3".parse()?)).await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  assert!(get_ip_route(&handle, IpVersion::V6, table).await?.is_empty());
+  assert_eq!(get_ip_route(&handle, IpVersion::V6, table + 1).await?.len(), 1);
+  kernel.remove(&new).await;
+
+  // Cleanup must still run with no active forwarding entries left.
+  let status = tokio::process::Command::new("nft")
+    .arg(format!("delete chain ip6 {name} pin"))
+    .status()
+    .await?;
+  assert!(status.success());
+  kernel.process(KernelEvent::Rescan).await?;
+  assert_eq!(table_rules(Ipv6, &name).await?, BTreeMap::from([(name, vec![])]));
+  let rule = make_ip_rule_mark(IpVersion::V6, 100, table, table);
+  assert!(!get_ip_rule(&handle, IpVersion::V6).await?.contains(&rule));
+  kernel.terminate().await;
+  remove_link(&handle, link).await?;
   Ok(())
 }
 

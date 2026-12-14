@@ -239,6 +239,13 @@ impl RtNetlink {
       .unwrap_or_else(|| self.next_table())
   }
 
+  // A failed firewall withdrawal must not free the prefix for another redirect.
+  pub async fn retire(&self, route: &RouteEntry) {
+    if let Some(table) = route.table_id {
+      self.del_route(table, route.prefix).await;
+    }
+  }
+
   // Keep the candidates so a copy can fall back to redirect again later.
   pub async fn release(&mut self, route: &mut RouteEntry) {
     let Some(table_id) = route.table_id.take() else {
