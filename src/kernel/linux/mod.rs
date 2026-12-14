@@ -75,26 +75,17 @@ struct ForwardingState {
 impl ForwardingState {
   async fn refresh(&mut self, rtnl: &mut RtNetlink, event: KernelEvent) -> Result<()> {
     let route_changed = self.route.as_mut().is_some_and(|route| route.affected(event));
-    let copy_changed = match event {
-      KernelEvent::RouteChanged(prefix)
-      | KernelEvent::RuleChanged(prefix)
-      | KernelEvent::RouteDeleted { prefix, .. } => self.copies.iter().any(|&ip| prefix.contains(ip)),
-      KernelEvent::Rescan => true,
-    };
-    if !route_changed && !copy_changed {
+    if !route_changed && !event.affects(&self.copies) {
       return Ok(());
     }
-    // Recheck copies on policy notifications, but don't retry a pending
-    // redirect in response to its own policy rule rollback.
-    let retry_redirect = route_changed || !matches!(event, KernelEvent::RuleChanged(_)) || self.active.is_some();
-    if let Err(error) = self.update(rtnl, retry_redirect).await {
+    if let Err(error) = self.update(rtnl).await {
       grace(self.disable().await, "failed to disable stale forwarding");
       return Err(error);
     }
     Ok(())
   }
 
-  async fn update(&mut self, rtnl: &mut RtNetlink, retry_redirect: bool) -> Result<()> {
+  async fn update(&mut self, rtnl: &mut RtNetlink) -> Result<()> {
     // Prefer copies over redirects among reachable targets
     // (draft-ietf-idr-flowspec-redirect-ip-16 Section 2.2).
     // If installing dup fails, do not redirect the original packet.
@@ -108,10 +99,6 @@ impl ForwardingState {
       }
     }
 
-    if !retry_redirect {
-      return Ok(());
-    }
-
     // Only issue a mark while its forwarding route is installed.
     let marked = self
       .active
@@ -123,7 +110,7 @@ impl ForwardingState {
     }
     self.disable().await?;
     if let Some(route) = &mut self.route {
-      rtnl.install_throw(route).await?;
+      rtnl.release(route).await;
     }
     Ok(())
   }
@@ -347,7 +334,11 @@ impl Kernel for Linux {
     }
     self.connect_rtnl()?;
     let rtnl = self.rtnl.as_mut().unwrap();
-    let mut first_error = rtnl.restore_rules(event).await.err();
+    let mut first_error = match event {
+      KernelEvent::ManagedRuleDeleted { afi, table_id } => return rtnl.restore_rule(afi, table_id).await,
+      KernelEvent::Rescan => rtnl.restore_rules().await.err(),
+      _ => None,
+    };
     for (id, state) in &mut self.forwarding {
       if let Err(error) = state.refresh(rtnl, event).await {
         if first_error.is_none() {

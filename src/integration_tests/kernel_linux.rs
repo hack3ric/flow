@@ -324,8 +324,6 @@ async fn test_ignored_routes() -> anyhow::Result<()> {
   print_ip_rule(true).await?;
   print_ip_route(false, 254).await?;
   print_ip_route(true, 254).await?;
-  print_ip_route(false, table_id).await?;
-  print_ip_route(true, table_id).await?;
 
   let nft_stmts = get_nft_stmts(Ipv4, &name, &name).await?;
   let nft6 = get_nft_stmts(Ipv6, &name, &name).await?;
@@ -334,49 +332,12 @@ async fn test_ignored_routes() -> anyhow::Result<()> {
   check_redirect(&name, &nft_stmts[0], "172.17.254.192/26", None, ACCEPT).await?;
   check_redirect(&name, &nft_stmts[1], "192.0.2.0/27", None, ACCEPT).await?;
   check_redirect(&name, &nft6[0], "fc42::/32", None, ACCEPT).await?;
-  let ip_rules = [
-    get_ip_rule(&handle, IpVersion::V4).await?,
-    get_ip_rule(&handle, IpVersion::V6).await?,
-  ];
-  let ip_routes = [
-    get_ip_route(&handle, IpVersion::V4, table_id).await?,
-    get_ip_route(&handle, IpVersion::V6, table_id).await?,
-  ];
-  let ip_rules: Vec<_> = ip_rules.into_iter().flatten().collect();
-  let ip_routes: Vec<_> = ip_routes.into_iter().flatten().collect();
+  assert_no_redirect_resources(&handle, table_id).await?;
   close_cli(chans).await;
   drop(exabgp);
   for msg in unreach_msgs {
     handle.route().del(msg).execute().await?;
   }
-
-  let ip_rules_exp: Vec<_> = [IpVersion::V4, IpVersion::V6]
-    .into_iter()
-    .map(|x| make_ip_rule_mark(x, 100, table_id, table_id))
-    .collect();
-  println!("> ip rule = {ip_rules:?}");
-  println!("> exp = {ip_rules_exp:?}");
-  assert!(ip_rules_exp.iter().all(|x| ip_rules.contains(x)));
-
-  let ip_routes_exp = ["172.17.254.192/26", "192.0.2.0/27", "fc42::/32"];
-  let mut ip_routes_exp: Vec<_> = ip_routes_exp
-    .into_iter()
-    .map(|prefix| {
-      let prefix = prefix.parse::<IpPrefix>().unwrap();
-      let mut msg = RouteMessageBuilder::<IpAddr>::new()
-        .kind(RouteType::Throw)
-        .table_id(table_id)
-        .destination_prefix(prefix.prefix(), prefix.len())
-        .unwrap()
-        .build();
-      if prefix.is_ipv6() {
-        msg.attributes.push(RouteAttribute::Oif(1));
-      }
-      msg
-    })
-    .collect();
-  ip_routes_exp.iter_mut().for_each(route_msg_normalize);
-  assert_eq!(ip_routes, ip_routes_exp);
 
   Ok(())
 }
@@ -416,6 +377,15 @@ async fn redirect_kernel(table_id: u32) -> anyhow::Result<(Linux, rtnetlink::Han
     unreachable!()
   };
   Ok((Linux::new(args.kernel).await?, handle, name))
+}
+
+async fn assert_no_redirect_resources(handle: &rtnetlink::Handle, table_id: u32) -> anyhow::Result<()> {
+  for family in [IpVersion::V4, IpVersion::V6] {
+    assert!(get_ip_route(handle, family.clone(), table_id).await?.is_empty());
+    let rule = make_ip_rule_mark(family.clone(), 100, table_id, table_id);
+    assert!(!get_ip_rule(handle, family).await?.contains(&rule));
+  }
+  Ok(())
 }
 
 fn redirect_to(ip: Ipv6Addr) -> RouteInfo<'static> {
@@ -905,11 +875,7 @@ async fn test_copy_packets() -> anyhow::Result<()> {
     let info = with_actions([copy, TrafficAction { terminal: false, sample: false }]);
     let continuing = kernel.apply(&spec, Some(&next), &info).await?;
     udp.send_to(b"copy-continue", addr).await?;
-    for family in [IpVersion::V4, IpVersion::V6] {
-      assert!(get_ip_route(&handle, family.clone(), table_id).await?.is_empty());
-      let rule = make_ip_rule_mark(family.clone(), 100, table_id, table_id);
-      assert!(!get_ip_rule(&handle, family).await?.contains(&rule));
-    }
+    assert_no_redirect_resources(&handle, table_id).await?;
     kernel.remove(&continuing).await;
     kernel.remove(&next).await;
     assert_eq!(table_rules(afi, &name).await?.len(), 1);
@@ -985,13 +951,9 @@ async fn test_copy_target_failover() -> anyhow::Result<()> {
 
   // A copy becoming reachable displaces a working redirect.
   let low = create_dummy_link(&handle, "198.18.16.1/24".parse()?).await?;
-  process_until(&mut kernel, KernelEvent::RouteChanged("198.18.16.0/24".parse()?)).await?;
+  process_until(&mut kernel, KernelEvent::TargetsChanged("198.18.16.0/24".parse()?)).await?;
   check(copy_rule(backup)).await?;
-  assert!(get_ip_route(&handle, IpVersion::V4, table_id).await?.is_empty());
-  for family in [IpVersion::V4, IpVersion::V6] {
-    let rule = make_ip_rule_mark(family.clone(), 100, table_id, table_id);
-    assert!(!get_ip_rule(&handle, family).await?.contains(&rule));
-  }
+  assert_no_redirect_resources(&handle, table_id).await?;
 
   // Policy changes matter even while no redirect table is allocated.
   let high = RouteMessageBuilder::<Ipv4Addr>::new()
@@ -1000,7 +962,7 @@ async fn test_copy_target_failover() -> anyhow::Result<()> {
     .output_interface(low)
     .build();
   handle.route().add(high.clone()).execute().await?;
-  kernel.process(KernelEvent::RuleChanged(IpPrefix::V4_ALL)).await?;
+  kernel.process(KernelEvent::TargetsChanged(IpPrefix::V4_ALL)).await?;
   check(copy_rule(preferred)).await?;
   let active = table_rules(Ipv4, &name).await?;
   kernel.process(KernelEvent::Rescan).await?;
@@ -1019,7 +981,7 @@ async fn test_copy_target_failover() -> anyhow::Result<()> {
   process_until(&mut kernel, KernelEvent::Rescan).await?;
   check(redirect_rule(table_id)).await?;
   handle.link().set(link_msg().up().build()).execute().await?;
-  process_until(&mut kernel, KernelEvent::RouteChanged("198.18.16.0/24".parse()?)).await?;
+  process_until(&mut kernel, KernelEvent::TargetsChanged("198.18.16.0/24".parse()?)).await?;
   check(copy_rule(backup)).await?;
 
   remove_link(&handle, low).await?;
@@ -1078,12 +1040,7 @@ async fn test_copy_activation_failure_keeps_fallback() -> anyhow::Result<()> {
   ));
   rename_chain(&name, "hidden", chain).await?;
   assert_eq!(table_rules(Ipv6, &name).await?, initial);
-  assert!(
-    get_ip_route(&handle, IpVersion::V6, table_id)
-      .await?
-      .iter()
-      .all(|r| r.header.kind == RouteType::Throw)
-  );
+  assert_no_redirect_resources(&handle, table_id).await?;
   kernel.process(KernelEvent::Rescan).await?;
   let active = table_rules(Ipv6, &name).await?;
   assert_eq!(*active[chain][0].expr, copy_rule(target));
@@ -1384,7 +1341,7 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   ));
   assert_eq!(table_rules(Ipv4, &name).await?, initial);
 
-  process_until(&mut kernel, KernelEvent::RouteChanged(target_prefix)).await?;
+  process_until(&mut kernel, KernelEvent::TargetsChanged(target_prefix)).await?;
   let installed = get_ip_route(&handle, IpVersion::V4, table_id).await?;
   assert_eq!(installed[0].header.kind, RouteType::Unicast);
   let active = table_rules(Ipv4, &name).await?;
@@ -1395,7 +1352,7 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   // Changing only the gateway must leave every nftables handle intact.
   let gw = "203.0.113.2".parse::<Ipv4Addr>()?;
   handle.route().add(route(gw)).replace().execute().await?;
-  process_until(&mut kernel, KernelEvent::RouteChanged(target_prefix)).await?;
+  process_until(&mut kernel, KernelEvent::TargetsChanged(target_prefix)).await?;
   kernel.process(KernelEvent::Rescan).await?;
   assert_eq!(table_rules(Ipv4, &name).await?, active);
   let routes = get_ip_route(&handle, IpVersion::V4, table_id).await?;
@@ -1429,10 +1386,7 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   let deleted = KernelEvent::RouteDeleted { table_id: RouteHeader::RT_TABLE_MAIN.into(), prefix: target_prefix };
   process_until(&mut kernel, deleted).await?;
   assert_eq!(table_rules(Ipv4, &name).await?, initial);
-  assert_eq!(
-    get_ip_route(&handle, IpVersion::V4, table_id).await?[0].header.kind,
-    RouteType::Throw
-  );
+  assert_no_redirect_resources(&handle, table_id).await?;
 
   // Replacement installs the new jumps before withdrawing the old ones.
   let replacement = kernel.apply(&spec, Some(&id), &info).await?;
@@ -1490,7 +1444,7 @@ async fn test_redirect_target_failover() -> anyhow::Result<()> {
     .build();
   let prefix = IpPrefix::from(IpAddr::V4(preferred));
   handle.route().add(route.clone()).execute().await?;
-  process_until(&mut kernel, KernelEvent::RouteChanged(prefix)).await?;
+  process_until(&mut kernel, KernelEvent::TargetsChanged(prefix)).await?;
   check_gateway(preferred).await?;
   handle.route().del(route).execute().await?;
   process_until(&mut kernel, KernelEvent::RouteDeleted {
@@ -1504,12 +1458,89 @@ async fn test_redirect_target_failover() -> anyhow::Result<()> {
   remove_link(&handle, link).await?;
   kernel.process(KernelEvent::Rescan).await?;
   check_redirect(&name, &parent[0], dst, None, DROP).await?;
-  let link = create_dummy_link(&handle, "198.18.10.1/24".parse()?).await?;
-  kernel.process(KernelEvent::RouteChanged("198.18.10.0/24".parse()?)).await?;
-  check_gateway(backup).await?;
+  assert_no_redirect_resources(&handle, table_id).await?;
+
+  // An inverted mark can change unmarked lookups even when the mark,
+  // priority and table look like a redirect rule for a higher table ID.
+  let policy_table = table_id + 1;
+  let link = create_dummy_link(&handle, "198.18.13.1/24".parse()?).await?;
+  let gateway = "198.18.13.2".parse()?;
+  let route = RouteMessageBuilder::<Ipv4Addr>::new()
+    .destination_prefix(backup, 32)
+    .table_id(policy_table)
+    .output_interface(link)
+    .gateway(gateway)
+    .build();
+  handle.route().add(route).execute().await?;
+  process_until(&mut kernel, KernelEvent::TargetsChanged(IpAddr::V4(backup).into())).await?;
+  assert_no_redirect_resources(&handle, table_id).await?;
+  let mut policy = make_ip_rule_mark(IpVersion::V4, 100, policy_table, policy_table);
+  policy.header.flags = rtnetlink::packet_route::rule::RuleFlags::Invert;
+  let mut rule = handle.rule().add().v4();
+  *rule.message_mut() = policy.clone();
+  rule.execute().await?;
+  process_until(&mut kernel, KernelEvent::TargetsChanged(IpPrefix::V4_ALL)).await?;
+  check_gateway(gateway).await?;
   check_redirect(&name, &parent[0], dst, Some(table_id), DROP).await?;
+  handle.rule().del(policy).execute().await?;
+  process_until(&mut kernel, KernelEvent::TargetsChanged(IpPrefix::V4_ALL)).await?;
+  check_redirect(&name, &parent[0], dst, None, DROP).await?;
+  assert_no_redirect_resources(&handle, table_id).await?;
   kernel.remove(&id).await;
-  assert!(get_ip_route(&handle, IpVersion::V4, table_id).await?.is_empty());
+  kernel.terminate().await;
+  remove_link(&handle, link).await?;
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_failed_preferred_target_preserves_default_route() -> anyhow::Result<()> {
+  use futures::StreamExt;
+  use rtnetlink::packet_core::NetlinkPayload::InnerMessage;
+  use rtnetlink::packet_route::RouteNetlinkMessage::{DelRoute, NewRoute};
+
+  let table_id = 0xffff01a0;
+  let (mut kernel, handle, _) = redirect_kernel(table_id).await?;
+  let link = create_dummy_link(&handle, "fd26::1/64".parse()?).await?;
+  let backup = "fd26::2".parse::<Ipv6Addr>()?;
+  let preferred = "fd27::2".parse::<Ipv6Addr>()?;
+  let info =
+    with_actions([backup, preferred].map(|ip| TrafficFilterAction::RedirectToIp { ip: ip.into(), copy: false }));
+  let spec = Flowspec::new_v6().with(Component::DstPort(Op::eq(80).into()))?;
+  kernel.apply(&spec, None, &info).await?;
+  let routes = get_ip_route(&handle, IpVersion::V6, table_id).await?;
+  assert_eq!(routes.len(), 1);
+  assert!(routes[0].attributes.contains(&RouteAttribute::Gateway(backup.into())));
+
+  // The preferred target resolves, but its off-link gateway cannot be
+  // installed on the redirect route without the onlink flag.
+  let route = RouteMessageBuilder::<Ipv6Addr>::new()
+    .destination_prefix(preferred, 128)
+    .output_interface(link)
+    .gateway("fd28::2".parse()?)
+    .onlink()
+    .build();
+  handle.route().add(route.clone()).execute().await?;
+  let (monitor, _, mut events) = rtnetlink::new_multicast_connection(&[rtnetlink::MulticastGroup::Ipv6Route])?;
+  tokio::spawn(monitor);
+  kernel.process(KernelEvent::TargetsChanged(IpPrefix::V6_ALL)).await?;
+  assert_eq!(get_ip_route(&handle, IpVersion::V6, table_id).await?, routes);
+
+  // Use deletion of the target as a barrier on the same notification stream.
+  // Replacing the working default would trigger another refresh indefinitely.
+  handle.route().del(route).execute().await?;
+  tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let (msg, _) = events.next().await.unwrap();
+      match msg.payload {
+        InnerMessage(NewRoute(route)) => assert!(!route.attributes.contains(&RouteAttribute::Table(table_id))),
+        InnerMessage(DelRoute(route)) if route.attributes.contains(&RouteAttribute::Destination(preferred.into())) => {
+          break;
+        }
+        _ => {}
+      }
+    }
+  })
+  .await?;
   kernel.terminate().await;
   remove_link(&handle, link).await?;
   Ok(())
@@ -1539,7 +1570,7 @@ async fn test_redirect_target_mixed_families() -> anyhow::Result<()> {
   // leave the usable IPv4 redirect active, with a retry on the next scan.
   let link6 = create_dummy_link(&handle, "fd19::1/64".parse()?).await?;
   kernel.fail_next_route_install();
-  kernel.process(KernelEvent::RuleChanged(IpPrefix::V6_ALL)).await?;
+  kernel.process(KernelEvent::TargetsChanged(IpPrefix::V6_ALL)).await?;
   assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
   assert_eq!(table_rules(Ipv4, &name).await?, active);
   kernel.process(KernelEvent::Rescan).await?;
@@ -1548,7 +1579,7 @@ async fn test_redirect_target_mixed_families() -> anyhow::Result<()> {
   assert!(preferred[0].attributes.contains(&RouteAttribute::Via(RouteVia::Inet6(v6))));
 
   remove_link(&handle, link6).await?;
-  kernel.process(KernelEvent::RouteChanged("fd19::/64".parse()?)).await?;
+  kernel.process(KernelEvent::TargetsChanged("fd19::/64".parse()?)).await?;
   assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
   assert_eq!(table_rules(Ipv4, &name).await?, active);
   kernel.terminate().await;
@@ -1585,7 +1616,7 @@ async fn test_ipv4_redirect_via_ipv6_gateway() -> anyhow::Result<()> {
   let rule = make_ip_rule_mark(IpVersion::V4, 100, table_id, table_id);
   handle.rule().del(rule.clone()).execute().await?;
 
-  process_until(&mut kernel, KernelEvent::RuleChanged(IpPrefix::V4_ALL)).await?;
+  process_until(&mut kernel, KernelEvent::ManagedRuleDeleted { afi: Ipv4, table_id }).await?;
   assert!(get_ip_rule(&handle, IpVersion::V4).await?.contains(&rule));
   assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
   assert_eq!(table_rules(Ipv4, &name).await?, rules);
@@ -1618,23 +1649,21 @@ async fn test_redirect_refresh_failure() -> anyhow::Result<()> {
   remove_link(&handle, old_link).await?;
   let link = create_dummy_link(&handle, "fd13::1/120".parse()?).await?;
   kernel.fail_next_route_install();
-  let event = KernelEvent::RouteChanged("fd13::/64".parse()?);
+  let event = KernelEvent::TargetsChanged("fd13::/64".parse()?);
   assert!(matches!(
     kernel.process(event).await,
     Err(KernelError::RtNetlink(NetlinkError(_)))
   ));
   check_redirect(&name, &parent[0], first, None, DROP).await?;
   check_redirect(&name, &parent[1], second, None, DROP).await?;
-  let routes = get_ip_route(&handle, IpVersion::V6, table_id).await?;
-  assert_eq!(routes.len(), 1);
-  assert_eq!(routes[0].header.kind, RouteType::Throw);
+  assert!(get_ip_route(&handle, IpVersion::V6, table_id).await?.is_empty());
 
   kernel.process(KernelEvent::Rescan).await?;
   check_redirect(&name, &parent[0], first, Some(table_id), DROP).await?;
   check_redirect(&name, &parent[1], second, None, DROP).await?;
   let routes = get_ip_route(&handle, IpVersion::V6, table_id).await?;
-  assert_eq!(routes.len(), 2);
-  assert!(routes.iter().any(|r| r.attributes.contains(&RouteAttribute::Oif(link))));
+  assert_eq!(routes.len(), 1);
+  assert!(routes[0].attributes.contains(&RouteAttribute::Oif(link)));
   kernel.terminate().await;
   remove_link(&handle, link).await?;
   Ok(())
@@ -1656,9 +1685,7 @@ async fn test_invalid_redirect_keeps_drop() -> anyhow::Result<()> {
     let id = kernel.apply(&spec, None, &info).await?;
     let rules = get_nft_stmts(Ipv6, &name, &name).await?;
     check_redirect(&name, &rules[0], "2001:db8:4::/48", None, DROP).await?;
-    if copy {
-      assert!(get_ip_route(&handle, IpVersion::V6, 0xffff0040).await?.is_empty());
-    }
+    assert_no_redirect_resources(&handle, 0xffff0040).await?;
     kernel.remove(&id).await;
     assert_eq!(
       table_rules(Ipv6, &name).await?,
@@ -1687,7 +1714,7 @@ async fn test_failed_route_preserves_table_reuse() -> anyhow::Result<()> {
   check_redirect(&name, &parent[0], "2001:db8:1::/48", Some(table_id), DROP).await?;
   check_redirect(&name, &parent[1], "2001:db8:2::/48", None, DROP).await?;
   let after_failure = get_ip_route(&handle, IpVersion::V6, table_id).await?;
-  kernel.process(KernelEvent::RouteChanged("fd10::/64".parse()?)).await?;
+  kernel.process(KernelEvent::TargetsChanged("fd10::/64".parse()?)).await?;
   assert_eq!(get_nft_stmts(Ipv6, &name, &name).await?, parent);
   check_redirect(&name, &parent[1], "2001:db8:2::/48", Some(table_id), DROP).await?;
   let after_retry = get_ip_route(&handle, IpVersion::V6, table_id).await?;
@@ -1707,17 +1734,16 @@ async fn test_failed_route_preserves_table_reuse() -> anyhow::Result<()> {
   assert_eq!(get_ip_route(&handle, IpVersion::V6, table_id).await?, after_retry);
 
   kernel.remove(&first_id).await;
+  assert_eq!(get_ip_route(&handle, IpVersion::V6, table_id).await?.len(), 1);
+  assert!(get_ip_rule(&handle, IpVersion::V6).await?.contains(&rule));
   kernel.remove(&second_id).await;
+  assert_no_redirect_resources(&handle, table_id).await?;
   kernel.terminate().await;
   remove_link(&handle, link).await?;
   assert_eq!(after_failure.len(), 1);
   assert_eq!(after_retry.len(), 2);
   assert!(get_ip_rule(&handle, IpVersion::V6).await?.contains(&other));
   handle.rule().del(other).execute().await?;
-  for family in [IpVersion::V4, IpVersion::V6] {
-    let rule = make_ip_rule_mark(family.clone(), 100, table_id, table_id);
-    assert!(!get_ip_rule(&handle, family).await?.contains(&rule));
-  }
   Ok(())
 }
 
@@ -1806,10 +1832,9 @@ async fn test_partial_policy_rule_failure() -> anyhow::Result<()> {
   let id = kernel.apply(&spec, None, &info).await?;
   let parent = get_nft_stmts(Ipv6, &name, &name).await?;
   check_redirect(&name, &parent[0], "2001:db8:3::/48", None, DROP).await?;
-  for version in [IpVersion::V4, IpVersion::V6] {
-    let rule = make_ip_rule_mark(version.clone(), 100, table_id, table_id);
-    assert!(!get_ip_rule(&handle, version).await?.contains(&rule));
-  }
+  // The notification from rolling back IPv4 must not trigger another install.
+  kernel.process(KernelEvent::ManagedRuleDeleted { afi: Ipv4, table_id }).await?;
+  assert_no_redirect_resources(&handle, table_id).await?;
   kernel.fail_next_ipv6_rule_install()?;
   assert!(matches!(
     kernel.process(KernelEvent::Rescan).await,
@@ -1828,24 +1853,61 @@ async fn test_partial_policy_rule_failure() -> anyhow::Result<()> {
 async fn test_withdraw_pending_redirect() -> anyhow::Result<()> {
   let table_id = 0xffff00a0;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
-  kernel.fail_next_ipv6_rule_install()?;
   let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:9::/48".parse()?, 0))?;
-  let mut info = redirect_to(Ipv6Addr::LOCALHOST);
+  let mut info = redirect_to("fd24::2".parse()?);
   let drop = TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 0. };
   info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
   let id = kernel.apply(&spec, None, &info).await?;
   let parent = get_nft_stmts(Ipv6, &name, &name).await?;
   check_redirect(&name, &parent[0], "2001:db8:9::/48", None, DROP).await?;
 
+  assert_no_redirect_resources(&handle, table_id).await?;
   kernel.remove(&id).await;
+  let link = create_dummy_link(&handle, "fd24::1/64".parse()?).await?;
   kernel.process(KernelEvent::Rescan).await?;
   assert_eq!(table_rules(Ipv6, &name).await?, BTreeMap::from([(name, vec![])]));
-  assert!(get_ip_route(&handle, IpVersion::V6, table_id).await?.is_empty());
+  assert_no_redirect_resources(&handle, table_id).await?;
   kernel.terminate().await;
+  remove_link(&handle, link).await?;
   Ok(())
 }
 
-// TODO: test prefix overlap
+#[apply(test_local!)]
+async fn test_rescan_overlapping_redirects() -> anyhow::Result<()> {
+  let table = 251;
+  let (mut kernel, handle, name) = redirect_kernel(table).await?;
+  let link = create_dummy_link(&handle, "fd25::1/64".parse()?).await?;
+  let other = create_dummy_link(&handle, "fd2a::1/64".parse()?).await?;
+  // Both redirects need a default route, so they must use different tables.
+  for (port, target) in [(80, "fd25::2"), (443, "fd2a::2")] {
+    let spec = Flowspec::new_v6().with(Component::DstPort(Op::eq(port).into()))?;
+    kernel.apply(&spec, None, &redirect_to(target.parse()?)).await?;
+  }
+  let first = get_ip_route(&handle, IpVersion::V6, table).await?;
+  let second = get_ip_route(&handle, IpVersion::V6, table + 1).await?;
+  assert_eq!(first.len(), 1);
+  assert_eq!(second.len(), 1);
+
+  // Losing the first target frees 251. Recovery must reuse it while 252
+  // stays active, even though the next higher table is reserved.
+  remove_link(&handle, link).await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  assert!(get_ip_route(&handle, IpVersion::V6, table).await?.is_empty());
+  let link = create_dummy_link(&handle, "fd25::1/64".parse()?).await?;
+  kernel.process(KernelEvent::Rescan).await?;
+  let recovered = get_ip_route(&handle, IpVersion::V6, table).await?;
+  assert_eq!(recovered.len(), 1);
+  assert!(recovered[0].attributes.contains(&RouteAttribute::Oif(link)));
+  assert_eq!(get_ip_route(&handle, IpVersion::V6, table + 1).await?, second);
+  let rules = table_rules(Ipv6, &name).await?;
+  let chain = action_chain(&rules[&name][0].expr);
+  assert_eq!(*rules[chain][0].expr, redirect_rule(table));
+
+  kernel.terminate().await;
+  remove_link(&handle, link).await?;
+  remove_link(&handle, other).await?;
+  Ok(())
+}
 
 async fn run_kernel_test_bird(
   init_table_id: u32,

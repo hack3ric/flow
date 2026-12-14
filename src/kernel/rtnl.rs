@@ -1,6 +1,5 @@
 use super::{KernelEvent, Result};
 use crate::net::{Afi, IpPrefix};
-use crate::util::grace;
 use clap::Args;
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::{Stream, StreamExt};
@@ -10,7 +9,7 @@ use rtnetlink::Error::NetlinkError;
 use rtnetlink::packet_core::{NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
 use rtnetlink::packet_route::link::LinkFlags;
 use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteType, RouteVia};
-use rtnetlink::packet_route::rule::RuleAction;
+use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage};
 use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::sys::AsyncSocket;
 use rtnetlink::{Handle, MulticastGroup, RouteMessageBuilder, RuleAddRequest};
@@ -99,8 +98,8 @@ impl RtNetlink {
     }
   }
 
-  async fn add(&mut self, prefix: IpPrefix, attrs: Option<&[RouteAttribute]>) -> Result<u32> {
-    let table_id = self.next_table_for(prefix);
+  async fn add(&mut self, prefix: IpPrefix, attrs: &[RouteAttribute]) -> Result<u32> {
+    let table_id = select_table(&self.rules, self.args.init_table_id, prefix).ok_or(super::Error::NoRoutingTable)?;
     let new_table = !self.rules.contains_key(&table_id);
     if new_table {
       self.clear_table(table_id).await?;
@@ -123,20 +122,18 @@ impl RtNetlink {
     Ok(table_id)
   }
 
-  // Each allocated table owns one rule per family, regardless of the
-  // destinations sharing it or the address family of their next hops.
-  pub async fn restore_rules(&self, event: KernelEvent) -> Result<()> {
-    if self.rules.is_empty() {
-      return Ok(());
+  pub async fn restore_rule(&self, afi: Afi, table_id: u32) -> Result<()> {
+    if self.rules.contains_key(&table_id) {
+      self.install_rule(afi, table_id).await?;
     }
+    Ok(())
+  }
+
+  // A shared table needs one rule per family, regardless of its destinations.
+  pub async fn restore_rules(&self) -> Result<()> {
     let mut first_error = None;
-    for afi in [Afi::Ipv4, Afi::Ipv6] {
-      match event {
-        KernelEvent::Rescan => {}
-        KernelEvent::RuleChanged(prefix) if prefix.afi() == afi => {}
-        _ => continue,
-      }
-      for &table in self.rules.keys() {
+    for &table in self.rules.keys() {
+      for afi in [Afi::Ipv4, Afi::Ipv6] {
         if let Err(error) = self.install_rule(afi, table).await {
           first_error.get_or_insert(error);
         }
@@ -148,7 +145,7 @@ impl RtNetlink {
   // A previous instance may have exited without removing its routes.
   // A stale, more-specific prefix would override a newly installed redirect.
   async fn clear_table(&self, table_id: u32) -> Result<()> {
-    if matches!(table_id, 0 | 253..=255) {
+    if reserved_table(table_id) {
       return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot clear a built-in routing table").into());
     }
     for afi in [Afi::Ipv4, Afi::Ipv6] {
@@ -203,17 +200,37 @@ impl RtNetlink {
     Err(io::Error::new(io::ErrorKind::Interrupted, "incomplete netlink dump").into())
   }
 
-  async fn install(&mut self, prefix: IpPrefix, table_id: u32, attrs: Option<&[RouteAttribute]>) -> Result<()> {
+  // The mark, table and priority are reserved for Flow in both families.
+  fn rule_table(&self, rule: &RuleMessage) -> Option<u32> {
+    use RuleAttribute::*;
+    // Only an exact, non-inverted match on a nonzero mark is safe to
+    // ignore for unmarked next-hop lookups, including during rollback.
+    if rule.header.action != RuleAction::ToTable || rule.header.flags.contains(RuleFlags::Invert) {
+      return None;
+    }
+    let mut table = u32::from(rule.header.table);
+    let mut mark = None;
+    let mut priority = 0;
+    for attr in &rule.attributes {
+      match *attr {
+        Table(id) => table = id,
+        FwMark(value) => mark = Some(value),
+        FwMask(mask) if mask != u32::MAX => return None,
+        Priority(value) => priority = value,
+        _ => {}
+      }
+    }
+    (table != 0 && table >= self.args.init_table_id && mark == Some(table) && priority == self.args.rt_rule_priority)
+      .then_some(table)
+  }
+
+  async fn install(&mut self, prefix: IpPrefix, table_id: u32, attrs: &[RouteAttribute]) -> Result<()> {
     let mut msg = RouteMessageBuilder::<IpAddr>::new()
       .destination_prefix(prefix.prefix(), prefix.len())
       .expect("destination prefix should be valid")
       .table_id(table_id)
       .build();
-    if let Some(attrs) = attrs {
-      msg.attributes.extend_from_slice(attrs);
-    } else {
-      msg.header.kind = RouteType::Throw;
-    }
+    msg.attributes.extend_from_slice(attrs);
     #[cfg(test)]
     if std::mem::take(&mut self.invalid_oif_once) {
       msg.attributes.retain(|attr| !matches!(attr, RouteAttribute::Oif(_)));
@@ -223,35 +240,18 @@ impl RtNetlink {
     Ok(())
   }
 
-  pub fn next_table(&self) -> u32 {
-    (self.rules)
-      .last_key_value()
-      .map(|(k, _)| *k + 1)
-      .unwrap_or(self.args.init_table_id)
-  }
-
-  pub fn next_table_for(&self, prefix: IpPrefix) -> u32 {
-    // TODO: room for optimization
-    (self.rules.iter())
-      .find(|(_, v)| v.iter().all(|p| !p.overlaps(prefix)))
-      .map(|(k, _)| *k)
-      .unwrap_or_else(|| self.next_table())
-  }
-
   // A failed firewall withdrawal must not free the prefix for another redirect.
   pub async fn retire(&self, route: &RouteEntry) {
-    if let Some(table) = route.table_id {
-      self.del_route(table, route.prefix).await;
+    if let Some(allocation) = &route.allocation {
+      self.del_route(allocation.table_id, route.prefix).await;
     }
   }
 
-  // Keep the candidates so a copy can fall back to redirect again later.
+  // Keep the candidates so a later change can reactivate the redirect.
   pub async fn release(&mut self, route: &mut RouteEntry) {
-    let Some(table_id) = route.table_id.take() else {
+    let Some(RouteAllocation { table_id, .. }) = route.allocation.take() else {
       return;
     };
-    route.attrs = None;
-    route.needs_install = true;
     let prefix = route.prefix;
     self.del_route(table_id, prefix).await;
 
@@ -264,14 +264,15 @@ impl RtNetlink {
   }
 
   async fn del_route(&self, table_id: u32, prefix: IpPrefix) {
-    let mut msg = RouteMessageBuilder::<IpAddr>::new()
+    let msg = RouteMessageBuilder::<IpAddr>::new()
       .destination_prefix(prefix.prefix(), prefix.len())
       .expect("destination prefix should be valid")
       .table_id(table_id)
       .build();
-    if self.handle.route().del(msg.clone()).execute().await.is_err() {
-      msg.header.kind = RouteType::Throw;
-      grace(self.handle.route().del(msg).execute().await, "failed to delete route");
+    match self.handle.route().del(msg).execute().await {
+      Ok(()) => {}
+      Err(NetlinkError(e)) if matches!(-e.raw_code(), ENOENT | ESRCH) => {}
+      Err(error) => log::warn!("failed to delete route for {prefix} in table {table_id}: {error}"),
     }
   }
 
@@ -300,32 +301,6 @@ impl RtNetlink {
     use NetlinkPayload::*;
     use RouteNetlinkMessage::*;
 
-    fn af_to_wildcard(f: AddressFamily) -> IpPrefix {
-      if f == AddressFamily::Inet {
-        IpPrefix::V4_ALL
-      } else {
-        IpPrefix::V6_ALL
-      }
-    }
-
-    fn route_msg_dst_prefix(msg: RouteMessage) -> IpPrefix {
-      use RouteAddress::{Inet, Inet6};
-      use RouteAttribute::Destination;
-      let dst_len = msg.header.destination_prefix_length;
-      (dst_len != 0)
-        .then(|| {
-          (msg.attributes.into_iter())
-            .filter_map(|x| match x {
-              Destination(Inet(ip)) => Some(IpPrefix::new(IpAddr::V4(ip), dst_len)),
-              Destination(Inet6(ip)) => Some(IpPrefix::new(IpAddr::V6(ip), dst_len)),
-              _ => None,
-            })
-            .next()
-        })
-        .flatten()
-        .unwrap_or_else(|| af_to_wildcard(msg.header.address_family))
-    }
-
     loop {
       select! {
         _ = self.timer.tick() => return KernelEvent::Rescan,
@@ -339,12 +314,19 @@ impl RtNetlink {
               KernelEvent::Rescan
             }
             DelLink(_) => KernelEvent::Rescan,
-            NewRoute(msg) => KernelEvent::RouteChanged(route_msg_dst_prefix(msg)),
-            DelRoute(msg) => {
-              let table_id = route_table(&msg);
-              KernelEvent::RouteDeleted { table_id, prefix: route_msg_dst_prefix(msg) }
+            NewRoute(msg) => KernelEvent::TargetsChanged(route_prefix(&msg)),
+            DelRoute(msg) => KernelEvent::RouteDeleted { table_id: route_table(&msg), prefix: route_prefix(&msg) },
+            // Our own rule changes cannot affect unmarked target lookups.
+            // Retrying on a rolled-back rule would loop on installation failure.
+            NewRule(msg) if self.rule_table(&msg).is_some() => continue,
+            NewRule(msg) => KernelEvent::TargetsChanged(af_to_wildcard(msg.header.family)),
+            DelRule(msg) => {
+              let prefix = af_to_wildcard(msg.header.family);
+              match self.rule_table(&msg) {
+                Some(table_id) => KernelEvent::ManagedRuleDeleted { afi: prefix.afi(), table_id },
+                None => KernelEvent::TargetsChanged(prefix),
+              }
             }
-            NewRule(msg) | DelRule(msg) => KernelEvent::RuleChanged(af_to_wildcard(msg.header.family)),
             _ => continue,
           };
           trace!("rtnetlink: {event:?}");
@@ -356,6 +338,10 @@ impl RtNetlink {
 
   /// Leave an unreachable route in place until the caller has disabled marking.
   pub async fn refresh_forwarding(&mut self, entry: &mut RouteEntry, activating: bool) -> Result<Option<u32>> {
+    // Reinstall before marking even if a deletion event is still queued.
+    if activating {
+      entry.invalidate();
+    }
     // Skip targets without a usable forwarding route
     // (draft-ietf-idr-flowspec-redirect-ip-16 Section 2.2).
     // Iterate in reverse to preserve Flow's preference for the last community.
@@ -366,9 +352,7 @@ impl RtNetlink {
         Ok(None) => continue,
         Ok(Some(rt)) => {
           let attrs = Self::redirect_attrs(rt, entry.prefix.afi(), target);
-          // On activation, reinstall even if a deletion event is still queued.
-          entry.needs_install |= activating;
-          self.update(entry, Some(attrs)).await
+          self.update(entry, attrs).await
         }
         Err(error) => Err(error),
       };
@@ -381,31 +365,26 @@ impl RtNetlink {
       }
     }
     if let Some(error) = first_error {
-      entry.needs_install = true;
+      entry.invalidate();
       return Err(error);
     }
     Ok(None)
   }
 
-  pub async fn install_throw(&mut self, entry: &mut RouteEntry) -> Result<()> {
-    self.update(entry, None).await?;
-    Ok(())
-  }
-
-  async fn update(&mut self, entry: &mut RouteEntry, attrs: Option<Vec<RouteAttribute>>) -> Result<u32> {
-    let table = match entry.table_id {
-      Some(table) if !entry.needs_install && entry.attrs == attrs => return Ok(table),
-      Some(table) => {
-        debug!("route attrs: {:?} -> {attrs:?}", entry.attrs);
-        self.install(entry.prefix, table, attrs.as_deref()).await?;
-        table
+  async fn update(&mut self, entry: &mut RouteEntry, attrs: Vec<RouteAttribute>) -> Result<u32> {
+    let table_id = if let Some(allocation) = &entry.allocation {
+      if allocation.attrs.as_ref() == Some(&attrs) {
+        return Ok(allocation.table_id);
       }
-      None => self.add(entry.prefix, attrs.as_deref()).await?,
+      // A failed replacement leaves the old route in place. A later
+      // candidate may still use it without generating a new notification.
+      self.install(entry.prefix, allocation.table_id, &attrs).await?;
+      allocation.table_id
+    } else {
+      self.add(entry.prefix, &attrs).await?
     };
-    entry.table_id = Some(table);
-    entry.attrs = attrs;
-    entry.needs_install = false;
-    Ok(table)
+    entry.allocation = Some(RouteAllocation { table_id, attrs: Some(attrs) });
+    Ok(table_id)
   }
 
   // Resolve a single next hop with the equivalent of `ip route get`.
@@ -470,10 +449,32 @@ impl RtNetlink {
   }
 }
 
+fn reserved_table(id: u32) -> bool {
+  matches!(id, 0 | 253..=255)
+}
+
+fn select_table(tables: &BTreeMap<u32, BTreeSet<IpPrefix>>, first: u32, prefix: IpPrefix) -> Option<u32> {
+  // Prefer sharing an existing table. Otherwise fill the lowest gap,
+  // including the last possible ID without wrapping back to zero.
+  tables
+    .iter()
+    .find(|(_, prefixes)| prefixes.iter().all(|p| !p.overlaps(prefix)))
+    .map(|(&id, _)| id)
+    .or_else(|| (first..=u32::MAX).find(|id| !reserved_table(*id) && !tables.contains_key(id)))
+}
+
 fn address_family(afi: Afi) -> AddressFamily {
   match afi {
     Afi::Ipv4 => AddressFamily::Inet,
     Afi::Ipv6 => AddressFamily::Inet6,
+  }
+}
+
+fn af_to_wildcard(family: AddressFamily) -> IpPrefix {
+  if family == AddressFamily::Inet {
+    IpPrefix::V4_ALL
+  } else {
+    IpPrefix::V6_ALL
   }
 }
 
@@ -488,33 +489,66 @@ fn route_table(msg: &RouteMessage) -> u32 {
     .unwrap_or(u32::from(msg.header.table))
 }
 
+fn route_prefix(msg: &RouteMessage) -> IpPrefix {
+  let len = msg.header.destination_prefix_length;
+  if len == 0 {
+    return af_to_wildcard(msg.header.address_family);
+  }
+  msg
+    .attributes
+    .iter()
+    .find_map(|attr| match attr {
+      RouteAttribute::Destination(RouteAddress::Inet(ip)) => Some(IpPrefix::new((*ip).into(), len)),
+      RouteAttribute::Destination(RouteAddress::Inet6(ip)) => Some(IpPrefix::new((*ip).into(), len)),
+      _ => None,
+    })
+    .unwrap_or_else(|| af_to_wildcard(msg.header.address_family))
+}
+
 #[derive(Debug, Clone)]
 pub struct RouteEntry {
   prefix: IpPrefix,
   targets: Vec<IpAddr>,
-  // Pending redirects own no routing table resources until add succeeds.
-  table_id: Option<u32>,
+  allocation: Option<RouteAllocation>,
+}
+
+#[derive(Debug, Clone)]
+struct RouteAllocation {
+  table_id: u32,
+  // None keeps the table reserved while a route needs reinstalling.
   attrs: Option<Vec<RouteAttribute>>,
-  needs_install: bool,
 }
 
 impl RouteEntry {
   pub fn new(prefix: IpPrefix, targets: Vec<IpAddr>) -> Self {
-    Self { prefix, targets, table_id: None, attrs: None, needs_install: true }
+    Self { prefix, targets, allocation: None }
+  }
+
+  fn invalidate(&mut self) {
+    if let Some(allocation) = &mut self.allocation {
+      allocation.attrs = None;
+    }
   }
 
   pub fn affected(&mut self, event: KernelEvent) -> bool {
-    let matches_target = |prefix: IpPrefix| self.targets.iter().any(|&ip| prefix.contains(ip));
-    match event {
-      // The managed destination need not contain the redirect's next hop.
-      KernelEvent::RouteDeleted { table_id, prefix } if Some(table_id) == self.table_id && prefix == self.prefix => {
-        self.needs_install = true;
-        true
-      }
-      KernelEvent::RouteChanged(prefix) | KernelEvent::RouteDeleted { prefix, .. } => matches_target(prefix),
-      // Retrying a pending install on its own policy rule rollback would loop.
-      KernelEvent::RuleChanged(prefix) => self.table_id.is_some() && matches_target(prefix),
-      KernelEvent::Rescan => true,
+    // The managed destination need not contain the redirect's next hop.
+    if let KernelEvent::RouteDeleted { table_id, prefix } = event
+      && prefix == self.prefix
+      && self.allocation.as_ref().is_some_and(|a| a.table_id == table_id)
+    {
+      self.invalidate();
+      return true;
+    }
+    event.affects(&self.targets)
+  }
+}
+
+impl KernelEvent {
+  pub fn affects(self, targets: &[IpAddr]) -> bool {
+    match self {
+      Self::TargetsChanged(prefix) | Self::RouteDeleted { prefix, .. } => targets.iter().any(|&ip| prefix.contains(ip)),
+      Self::ManagedRuleDeleted { .. } => false,
+      Self::Rescan => true,
     }
   }
 }
@@ -548,6 +582,18 @@ pub struct RtNetlinkArgs {
 mod tests {
   use super::*;
   use futures::stream;
+
+  #[test]
+  fn test_table_id_limits() {
+    let mut tables = BTreeMap::new();
+    let prefix = IpPrefix::V6_ALL;
+    assert_eq!(select_table(&tables, 0, prefix), Some(1));
+    assert_eq!(select_table(&tables, 253, prefix), Some(256));
+    assert_eq!(select_table(&tables, u32::MAX, prefix), Some(u32::MAX));
+    tables.insert(u32::MAX, BTreeSet::from([prefix]));
+    assert_eq!(select_table(&tables, u32::MAX, prefix), None);
+    assert_eq!(select_table(&tables, 1, IpPrefix::V4_ALL), Some(u32::MAX));
+  }
 
   #[tokio::test]
   async fn test_incomplete_dump_discards_partial_results() {

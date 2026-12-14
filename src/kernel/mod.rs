@@ -13,7 +13,7 @@ mod rtnl;
 
 use crate::bgp::flow::Flowspec;
 use crate::bgp::route::RouteInfo;
-use crate::net::IpPrefix;
+use crate::net::{Afi, IpPrefix};
 use serde::{Deserialize, Serialize};
 use std::future::{Future, pending, ready};
 use strum::Display;
@@ -21,8 +21,8 @@ use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelEvent {
-  RouteChanged(IpPrefix),
-  RuleChanged(IpPrefix),
+  TargetsChanged(IpPrefix),
+  ManagedRuleDeleted { afi: Afi, table_id: u32 },
   RouteDeleted { table_id: u32, prefix: IpPrefix },
   Rescan,
 }
@@ -161,6 +161,10 @@ pub enum Error {
   #[cfg(rtnetlink_supported)]
   #[error(transparent)]
   RtNetlinkSocket(#[from] std::io::Error),
+
+  #[cfg(rtnetlink_supported)]
+  #[error("no routing table available for redirect")]
+  NoRoutingTable,
 
   #[error("nft did not return the installed rule handle")]
   MissingRuleHandle,

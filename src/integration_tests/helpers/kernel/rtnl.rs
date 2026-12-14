@@ -101,7 +101,16 @@ pub async fn get_ip_route(handle: &Handle, ip_version: IpVersion, table: u32) ->
   let mut buf = Vec::new();
   let mut stream = handle.route().get(msg).execute();
   while let Some(mut msg) = stream.try_next().await? {
-    if msg.header.table as u32 == table || msg.attributes.contains(&RouteAttribute::Table(table)) {
+    // The header can contain RT_TABLE_COMPAT (252) for a larger table.
+    let id = msg
+      .attributes
+      .iter()
+      .find_map(|attr| match attr {
+        RouteAttribute::Table(id) => Some(*id),
+        _ => None,
+      })
+      .unwrap_or(u32::from(msg.header.table));
+    if id == table {
       route_msg_normalize(&mut msg);
       buf.push(msg);
     }
