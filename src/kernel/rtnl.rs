@@ -12,7 +12,7 @@ use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage,
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage};
 use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::sys::AsyncSocket;
-use rtnetlink::{Handle, MulticastGroup, RouteMessageBuilder, RuleAddRequest};
+use rtnetlink::{Handle, MulticastGroup, RouteAddRequest, RouteMessageBuilder, RuleAddRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -91,11 +91,7 @@ impl RtNetlink {
 
   // Only a table we already initialized can assume EEXIST means success.
   async fn install_rule(&self, afi: Afi, table: u32) -> Result<()> {
-    match self.create_rule(afi, table).await {
-      Ok(()) => Ok(()),
-      Err(NetlinkError(e)) if e.raw_code() == -EEXIST => Ok(()),
-      Err(error) => Err(error.into()),
-    }
+    allow_existing(self.create_rule(afi, table).await)
   }
 
   async fn add(&mut self, prefix: IpPrefix, attrs: &[RouteAttribute]) -> Result<u32> {
@@ -110,11 +106,11 @@ impl RtNetlink {
       }
     }
 
-    if let Err(error) = self.install(prefix, table_id, attrs).await {
+    if let Err(error) = self.route_add(prefix, table_id, attrs).replace().execute().await {
       if new_table {
         self.del_rules(table_id).await;
       }
-      return Err(error);
+      return Err(error.into());
     }
 
     // Only installed routes may reserve prefixes in a shared table.
@@ -224,7 +220,7 @@ impl RtNetlink {
       .then_some(table)
   }
 
-  async fn install(&mut self, prefix: IpPrefix, table_id: u32, attrs: &[RouteAttribute]) -> Result<()> {
+  fn route_add(&mut self, prefix: IpPrefix, table_id: u32, attrs: &[RouteAttribute]) -> RouteAddRequest {
     let mut msg = RouteMessageBuilder::<IpAddr>::new()
       .destination_prefix(prefix.prefix(), prefix.len())
       .expect("destination prefix should be valid")
@@ -236,8 +232,7 @@ impl RtNetlink {
       msg.attributes.retain(|attr| !matches!(attr, RouteAttribute::Oif(_)));
       msg.attributes.push(RouteAttribute::Oif(u32::MAX));
     }
-    self.handle.route().add(msg).replace().execute().await?;
-    Ok(())
+    self.handle.route().add(msg)
   }
 
   // A failed firewall withdrawal must not free the prefix for another redirect.
@@ -337,11 +332,7 @@ impl RtNetlink {
   }
 
   /// Leave an unreachable route in place until the caller has disabled marking.
-  pub async fn refresh_forwarding(&mut self, entry: &mut RouteEntry, activating: bool) -> Result<Option<u32>> {
-    // Reinstall before marking even if a deletion event is still queued.
-    if activating {
-      entry.invalidate();
-    }
+  pub async fn refresh_forwarding(&mut self, entry: &mut RouteEntry, verify: bool) -> Result<Option<u32>> {
     // Skip targets without a usable forwarding route
     // (draft-ietf-idr-flowspec-redirect-ip-16 Section 2.2).
     // Iterate in reverse to preserve Flow's preference for the last community.
@@ -352,7 +343,7 @@ impl RtNetlink {
         Ok(None) => continue,
         Ok(Some(rt)) => {
           let attrs = Self::redirect_attrs(rt, entry.prefix.afi(), target);
-          self.update(entry, attrs).await
+          self.update(entry, attrs, verify).await
         }
         Err(error) => Err(error),
       };
@@ -364,26 +355,27 @@ impl RtNetlink {
         }
       }
     }
-    if let Some(error) = first_error {
-      entry.invalidate();
-      return Err(error);
-    }
-    Ok(None)
+    first_error.map_or(Ok(None), Err)
   }
 
-  async fn update(&mut self, entry: &mut RouteEntry, attrs: Vec<RouteAttribute>) -> Result<u32> {
+  async fn update(&mut self, entry: &mut RouteEntry, attrs: Vec<RouteAttribute>, verify: bool) -> Result<u32> {
     let table_id = if let Some(allocation) = &entry.allocation {
-      if allocation.attrs.as_ref() == Some(&attrs) {
-        return Ok(allocation.table_id);
+      let table = allocation.table_id;
+      if allocation.attrs == attrs {
+        // An exclusive add repairs a missed deletion without replacing a
+        // healthy route and triggering another target notification.
+        if verify {
+          allow_existing(self.route_add(entry.prefix, table, &attrs).execute().await)?;
+        }
+        return Ok(table);
       }
-      // A failed replacement leaves the old route in place. A later
-      // candidate may still use it without generating a new notification.
-      self.install(entry.prefix, allocation.table_id, &attrs).await?;
-      allocation.table_id
+      // Keep the working fallback cached until the replacement succeeds.
+      self.route_add(entry.prefix, table, &attrs).replace().execute().await?;
+      table
     } else {
       self.add(entry.prefix, &attrs).await?
     };
-    entry.allocation = Some(RouteAllocation { table_id, attrs: Some(attrs) });
+    entry.allocation = Some(RouteAllocation { table_id, attrs });
     Ok(table_id)
   }
 
@@ -463,6 +455,14 @@ fn select_table(tables: &BTreeMap<u32, BTreeSet<IpPrefix>>, first: u32, prefix: 
     .or_else(|| (first..=u32::MAX).find(|id| !reserved_table(*id) && !tables.contains_key(id)))
 }
 
+fn allow_existing(result: Result<(), rtnetlink::Error>) -> Result<()> {
+  match result {
+    Ok(()) => Ok(()),
+    Err(NetlinkError(e)) if e.raw_code() == -EEXIST => Ok(()),
+    Err(error) => Err(error.into()),
+  }
+}
+
 fn address_family(afi: Afi) -> AddressFamily {
   match afi {
     Afi::Ipv4 => AddressFamily::Inet,
@@ -508,15 +508,14 @@ fn route_prefix(msg: &RouteMessage) -> IpPrefix {
 #[derive(Debug, Clone)]
 pub struct RouteEntry {
   prefix: IpPrefix,
-  targets: Vec<IpAddr>,
+  pub(super) targets: Vec<IpAddr>,
   allocation: Option<RouteAllocation>,
 }
 
 #[derive(Debug, Clone)]
 struct RouteAllocation {
   table_id: u32,
-  // None keeps the table reserved while a route needs reinstalling.
-  attrs: Option<Vec<RouteAttribute>>,
+  attrs: Vec<RouteAttribute>,
 }
 
 impl RouteEntry {
@@ -524,22 +523,9 @@ impl RouteEntry {
     Self { prefix, targets, allocation: None }
   }
 
-  fn invalidate(&mut self) {
-    if let Some(allocation) = &mut self.allocation {
-      allocation.attrs = None;
-    }
-  }
-
-  pub fn affected(&mut self, event: KernelEvent) -> bool {
-    // The managed destination need not contain the redirect's next hop.
-    if let KernelEvent::RouteDeleted { table_id, prefix } = event
-      && prefix == self.prefix
-      && self.allocation.as_ref().is_some_and(|a| a.table_id == table_id)
-    {
-      self.invalidate();
-      return true;
-    }
-    event.affects(&self.targets)
+  pub fn deleted_by(&self, event: KernelEvent) -> bool {
+    matches!(event, KernelEvent::RouteDeleted { table_id, prefix }
+      if prefix == self.prefix && self.allocation.as_ref().is_some_and(|a| a.table_id == table_id))
   }
 }
 
@@ -555,10 +541,10 @@ impl KernelEvent {
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
 pub struct RtNetlinkArgs {
-  /// Time between each routing table scan.
+  /// Seconds between checks for missed routing changes.
   ///
-  /// Netlink allows route change notifications and does not need to scan the
-  /// entire routing table every time, so this value could be set higher.
+  /// Flow responds to netlink notifications between scans. Each scan
+  /// retries the policy rules and forwarding routes for active redirects.
   #[arg(long, value_name = "TIME", default_value_t = 60)]
   pub route_scan_time: u64,
 

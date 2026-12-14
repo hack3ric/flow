@@ -1275,11 +1275,11 @@ async fn test_redirect_activation_retry() -> anyhow::Result<()> {
     .build();
   handle.route().del(forwarding).execute().await?;
 
-  // Retry before processing the deletion notification. The next hop is
-  // unchanged.
+  // A target notification can arrive before either a rescan or the
+  // deletion event. Reinstall the route before enabling the mark.
   kernel.fail_next_route_install();
   assert!(matches!(
-    kernel.process(KernelEvent::Rescan).await,
+    kernel.process(KernelEvent::TargetsChanged("fd14::/64".parse()?)).await,
     Err(KernelError::RtNetlink(NetlinkError(_)))
   ));
   assert_eq!(table_rules(Ipv6, &name).await?, initial);
@@ -1367,6 +1367,12 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   handle.route().del(forwarding.clone()).execute().await?;
   let deleted = KernelEvent::RouteDeleted { table_id, prefix: spec.dst_prefix() };
   process_until(&mut kernel, deleted).await?;
+  assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
+  assert_eq!(table_rules(Ipv4, &name).await?, active);
+
+  // Leave the deletion notification queued. A scan alone must repair the route.
+  handle.route().del(forwarding.clone()).execute().await?;
+  kernel.process(KernelEvent::Rescan).await?;
   assert_eq!(get_ip_route(&handle, IpVersion::V4, table_id).await?, routes);
   assert_eq!(table_rules(Ipv4, &name).await?, active);
 
@@ -1523,6 +1529,7 @@ async fn test_failed_preferred_target_preserves_default_route() -> anyhow::Resul
   let (monitor, _, mut events) = rtnetlink::new_multicast_connection(&[rtnetlink::MulticastGroup::Ipv6Route])?;
   tokio::spawn(monitor);
   kernel.process(KernelEvent::TargetsChanged(IpPrefix::V6_ALL)).await?;
+  kernel.process(KernelEvent::Rescan).await?;
   assert_eq!(get_ip_route(&handle, IpVersion::V6, table_id).await?, routes);
 
   // Use deletion of the target as a barrier on the same notification stream.
@@ -1887,6 +1894,15 @@ async fn test_rescan_overlapping_redirects() -> anyhow::Result<()> {
   let second = get_ip_route(&handle, IpVersion::V6, table + 1).await?;
   assert_eq!(first.len(), 1);
   assert_eq!(second.len(), 1);
+  let active = table_rules(Ipv6, &name).await?;
+
+  let route = RouteMessageBuilder::<Ipv6Addr>::new().table_id(table + 1).build();
+  handle.route().del(route).execute().await?;
+  assert!(get_ip_route(&handle, IpVersion::V6, table + 1).await?.is_empty());
+  kernel.process(KernelEvent::Rescan).await?;
+  assert_eq!(get_ip_route(&handle, IpVersion::V6, table).await?, first);
+  assert_eq!(get_ip_route(&handle, IpVersion::V6, table + 1).await?, second);
+  assert_eq!(table_rules(Ipv6, &name).await?, active);
 
   // Losing the first target frees 251. Recovery must reuse it while 252
   // stays active, even though the next higher table is reserved.

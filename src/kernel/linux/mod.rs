@@ -74,18 +74,21 @@ struct ForwardingState {
 
 impl ForwardingState {
   async fn refresh(&mut self, rtnl: &mut RtNetlink, event: KernelEvent) -> Result<()> {
-    let route_changed = self.route.as_mut().is_some_and(|route| route.affected(event));
-    if !route_changed && !event.affects(&self.copies) {
+    // The deleted forwarding prefix need not contain any of the targets.
+    let deleted = self.route.as_ref().is_some_and(|route| route.deleted_by(event));
+    let targets_changed =
+      event.affects(&self.copies) || self.route.as_ref().is_some_and(|route| event.affects(&route.targets));
+    if !deleted && !targets_changed {
       return Ok(());
     }
-    if let Err(error) = self.update(rtnl).await {
+    if let Err(error) = self.update(rtnl, deleted || event == KernelEvent::Rescan).await {
       grace(self.disable().await, "failed to disable stale forwarding");
       return Err(error);
     }
     Ok(())
   }
 
-  async fn update(&mut self, rtnl: &mut RtNetlink) -> Result<()> {
+  async fn update(&mut self, rtnl: &mut RtNetlink, verify: bool) -> Result<()> {
     // Prefer copies over redirects among reachable targets
     // (draft-ietf-idr-flowspec-redirect-ip-16 Section 2.2).
     // If installing dup fails, do not redirect the original packet.
@@ -104,7 +107,7 @@ impl ForwardingState {
       .active
       .is_some_and(|current| matches!(current.action, Forwarding::Redirect(_)));
     if let Some(route) = &mut self.route
-      && let Some(table) = rtnl.refresh_forwarding(route, !marked).await?
+      && let Some(table) = rtnl.refresh_forwarding(route, verify || !marked).await?
     {
       return self.enable(Forwarding::Redirect(table)).await;
     }
