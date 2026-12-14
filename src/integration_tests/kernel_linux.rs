@@ -669,6 +669,8 @@ async fn test_transport_protocols() -> anyhow::Result<()> {
     (Component::TcpFlags(Op::all(0).into()), &[6]),
     (Component::TcpFlags(Op::not_any(Op::SYN).into()), &[6]),
     (Component::TcpFlags(Op::any(Op::SYN).into()), &[]),
+    (Component::TcpFlags(Op::not_any(0x800).into()), &[6]),
+    (Component::TcpFlags(Op::any(0x800 | Op::ACK).into()), &[]),
   ] {
     let spec = Flowspec::try_from_components(Ipv4, [component])?;
     let id = kernel.apply(&spec, None, &drop).await?;
@@ -684,6 +686,32 @@ async fn test_transport_protocols() -> anyhow::Result<()> {
     }
     kernel.remove(&id).await;
   }
+
+  // Match both octets while keeping the TCP data offset at five words.
+  let ops = Op::all(0x100 | Op::SYN).and(Op::not_any(Op::ACK));
+  let spec = Flowspec::try_from_components(Ipv4, [Component::TcpFlags(ops)])?;
+  let id = kernel.apply(&spec, None, &drop).await?;
+  packet[9] = 6;
+  for (flags, matched) in [(0x0002u16, false), (0x0100, false), (0x0102, true), (0x0112, false)] {
+    packet[32..34].copy_from_slice(&(0x5000 | flags).to_be_bytes());
+    let result = sendto(sock.as_raw_fd(), &packet, &addr, MsgFlags::empty());
+    let expected = if matched { Err(Errno::EPERM) } else { Ok(packet.len()) };
+    assert_eq!(result, expected, "{spec}, flags {flags:#x}");
+  }
+  kernel.remove(&id).await;
+
+  // The data offset is treated as zero, so this matches every readable
+  // flags byte. A non-initial fragment still has protocol 6 but no TCP header.
+  let flags = Op::not_all(0x1000 | Op::SYN);
+  let spec = Flowspec::try_from_components(Ipv4, [Component::TcpFlags(flags.into())])?;
+  let id = kernel.apply(&spec, None, &drop).await?;
+  packet[32..34].copy_from_slice(&[0x50, Op::SYN as u8]);
+  let send = |bytes: &[u8]| sendto(sock.as_raw_fd(), bytes, &addr, MsgFlags::empty());
+  assert_eq!(send(&packet), Err(Errno::EPERM));
+  assert_eq!(send(&packet[..33]), Ok(33)); // Ends just before the flags byte.
+  packet[6..8].copy_from_slice(&1u16.to_be_bytes());
+  assert_eq!(send(&packet), Ok(packet.len()));
+  kernel.remove(&id).await;
   close_output_kernel(kernel, Ipv4, &name).await
 }
 

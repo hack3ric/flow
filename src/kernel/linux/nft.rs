@@ -1,9 +1,9 @@
 use super::Forwarding;
-use crate::bgp::flow::{Bitmask, BitmaskFlags, Component, ComponentKind, Flowspec, Numeric, NumericFlags, Op, Ops};
+use crate::bgp::flow::{Bitmask, Component, ComponentKind, Flowspec, Numeric, NumericFlags, Op, Ops};
 use crate::bgp::route::{ExtCommunity, Ipv6ExtCommunity, RouteInfo, TrafficFilterAction};
 use crate::kernel::{Error, Result};
 use crate::net::{Afi, IpPrefix};
-use crate::util::{Intersect, TruthTable, grace};
+use crate::util::{Intersect, grace};
 use nftables::batch::Batch;
 use nftables::expr::Expression::{Number, String as Str};
 use nftables::helper::{
@@ -325,31 +325,7 @@ impl Component {
       IcmpType(ops) if tp == Icmp => range_stmt_branch(make_payload_field(th, "type"), ops, 0xff)?,
       IcmpCode(ops) if tp == Icmp => range_stmt_branch(make_payload_field(th, "code"), ops, 0xff)?,
       IcmpType(_) | IcmpCode(_) => return Err(Error::MatchNothing),
-      TcpFlags(ops) => {
-        let tt = ops.to_truth_table();
-        let tt = tt.shrink(0b11111111);
-        if tt.is_always_false() {
-          return Err(Error::MatchNothing);
-        } else if tt.is_always_true() {
-          return Ok(SmallVec::new_const());
-        }
-        smallvec_inline![smallvec_inline![make_match(
-          if tt.inv {
-            stmt::Operator::NEQ
-          } else {
-            stmt::Operator::EQ
-          },
-          expr::Expression::BinaryOperation(Box::new(expr::BinaryOperation::AND(
-            make_payload_field("tcp", "flags"),
-            Number(tt.mask as u32),
-          ))),
-          expr::Expression::Named(expr::NamedExpression::Set(
-            (tt.truth.iter().copied())
-              .map(|x| expr::SetItem::Element(Number(x as u32)))
-              .collect(),
-          )),
-        )]]
-      }
+      TcpFlags(ops) => tcp_flag_stmts(ops)?,
       PacketLen(ops) => {
         let ops = if afi == Afi::Ipv4 {
           Cow::Borrowed(ops)
@@ -365,6 +341,39 @@ impl Component {
     };
     Ok(result)
   }
+}
+
+fn tcp_flag_stmts(ops: &Ops<Bitmask>) -> Result<StatementBranch<'static>> {
+  // RFC 8955 Section 4.2.2.9 treats the data offset as zero. Keep the
+  // original operands so a comparison requiring a data offset bit fails.
+  let mask = ops.0.iter().fold(0, |mask, op| mask | op.value) & 0x0fff;
+  // Enumerate the submasks in descending order, including zero.
+  let flags = std::iter::successors(Some(mask), |bits| bits.checked_sub(1).map(|n| n & mask));
+  let (allowed, excluded): (Vec<_>, Vec<_>) = flags.partition(|&bits| ops.op(bits));
+  if allowed.is_empty() {
+    return Err(Error::MatchNothing);
+  }
+  if excluded.is_empty() {
+    // Even an unrestricted match requires a readable flags byte. The
+    // protocol guard alone also matches non-initial fragments.
+    let readable = make_match(stmt::Operator::GEQ, make_payload_field("tcp", "flags"), Number(0));
+    return Ok(smallvec_inline![smallvec_inline![readable]]);
+  }
+
+  let field = if mask <= 0xff {
+    make_payload_field("tcp", "flags")
+  } else {
+    make_payload_raw(expr::PayloadBase::TH, 96, 16)
+  };
+  let left = expr::Expression::BinaryOperation(Box::new(expr::BinaryOperation::AND(field, Number(mask as u32))));
+  let (op, values) = if allowed.len() <= excluded.len() {
+    (stmt::Operator::EQ, allowed)
+  } else {
+    (stmt::Operator::NEQ, excluded)
+  };
+  let items = values.into_iter().rev().map(|x| expr::SetItem::Element(Number(x as u32)));
+  let right = expr::Expression::Named(expr::NamedExpression::Set(items.collect()));
+  Ok(smallvec_inline![smallvec_inline![make_match(op, left, right)]])
 }
 
 fn ipv4_fragment_stmts(ops: &Ops<Bitmask>) -> Result<StatementBranch<'static>> {
@@ -802,27 +811,6 @@ impl Ops<Numeric> {
   }
 }
 
-impl Ops<Bitmask> {
-  fn to_truth_table(&self) -> TruthTable {
-    let mut buf = TruthTable::always_false();
-    let mut cur = self.0[0].to_truth_table();
-
-    for op in &self.0[1..] {
-      if op.is_and() {
-        if cur.is_always_false() {
-          continue;
-        }
-        cur = cur.and(op.to_truth_table());
-      } else {
-        buf = buf.or(cur);
-        cur = op.to_truth_table();
-      }
-    }
-    buf = buf.or(cur);
-    buf
-  }
-}
-
 impl Op<Numeric> {
   fn to_ranges(self) -> Option<(RangeInclusive<u64>, Option<RangeInclusive<u64>>)> {
     use NumericFlags::*;
@@ -872,23 +860,6 @@ impl Op<Numeric> {
   }
 }
 
-impl Op<Bitmask> {
-  pub fn to_truth_table(self) -> TruthTable {
-    use BitmaskFlags::*;
-    let (inv, init) = match (BitmaskFlags::from_repr(self.flags & 0b11).unwrap(), self.value) {
-      (Any | NotAll, 0) => (false, None), // always false
-      (NotAny | All, 0) => (true, None),  // always true
-      (Any, _) => (true, Some(0)),
-      (NotAny, _) => (false, Some(0)),
-      (All, _) => (false, Some(self.value)),
-      (NotAll, _) => (true, Some(self.value)),
-    };
-    let mut truth = BTreeSet::new();
-    truth.extend(init);
-    TruthTable { mask: self.value, inv, truth }
-  }
-}
-
 /// This assumes the ranges are sorted as (range.start, range.end).
 fn is_sorted_ranges_always_true<'a>(ranges: impl IntoIterator<Item = &'a RangeInclusive<u64>>) -> bool {
   let mut iter = ranges.into_iter();
@@ -909,6 +880,7 @@ fn is_sorted_ranges_always_true<'a>(ranges: impl IntoIterator<Item = &'a RangeIn
 mod tests {
   use super::*;
   use TrafficFilterAction::*;
+  use stmt::Operator::{EQ, NEQ};
   use test_case::test_case;
 
   #[test_case(None, &[6, 17]; "all protocols")]
@@ -917,6 +889,7 @@ mod tests {
   #[test_case(Some(Component::TcpFlags(Op::all(0).into())), &[6]; "unrestricted TCP flags")]
   fn test_port_protocol(component: Option<Component>, expected: &[u64]) -> anyhow::Result<()> {
     // Full port ranges simplify away, but the protocol restriction must remain.
+    let tcp_flags = matches!(component, Some(Component::TcpFlags(_)));
     let ports = [
       Component::Port(Op::ge(0).into()),
       Component::DstPort(Op::ge(0).into()),
@@ -926,7 +899,7 @@ mod tests {
     let branches = spec.to_nft_stmts()?.collect::<Result<Vec<_>>>()?;
     let protocols = ranges_to_expr(expected.iter().map(|&p| p..=p).collect(), 0xff)?;
     let guard = make_match(stmt::Operator::EQ, make_meta(expr::MetaKey::L4proto), protocols);
-    assert_eq!(branches.len(), 1);
+    assert_eq!(branches.len(), if tcp_flags { 2 } else { 1 });
     assert_eq!(branches[0].len(), 1);
     assert_eq!(branches[0][0].as_slice(), [guard]);
     Ok(())
@@ -942,11 +915,12 @@ mod tests {
     protocol: Option<Ops<Numeric>>,
     expected: u32,
   ) -> anyhow::Result<()> {
+    let tcp_flags = matches!(component, Component::TcpFlags(_));
     let components = std::iter::once(component).chain(protocol.map(Component::Protocol));
     let spec = Flowspec::try_from_components(Afi::Ipv6, components)?;
     let branches = spec.to_nft_stmts()?.collect::<Result<Vec<_>>>()?;
     let guard = make_match(stmt::Operator::EQ, make_meta(expr::MetaKey::L4proto), Number(expected));
-    assert_eq!(branches.len(), 1);
+    assert_eq!(branches.len(), if tcp_flags { 2 } else { 1 });
     assert_eq!(branches[0].len(), 1);
     assert_eq!(branches[0][0].as_slice(), [guard]);
     Ok(())
@@ -966,6 +940,49 @@ mod tests {
     let spec = Flowspec::try_from_components(Afi::Ipv4, [component, Component::DstPort(Op::eq(80).into())])?;
     assert!(matches!(spec.to_nft_stmts(), Err(Error::MatchNothing)));
     Ok(())
+  }
+
+  #[test_case(Op::any(Op::SYN).into(), 0x02, EQ; "single flag")]
+  #[test_case(Op::not_all(Op::SYN | Op::ACK).into(), 0x12, NEQ; "complement")]
+  #[test_case(Op::all(3).and(Op::not_any(12)).and(Op::any(255)).or(Op::all(51)), 0xff, EQ; "compound")]
+  #[test_case(Op::any(0x800).and(Op::not_any(Op::ACK)), 0x810, EQ; "sparse wide mask")]
+  #[test_case(Op::any(0x0fff).into(), 0xfff, NEQ; "all twelve bits")]
+  #[test_case(Op::any(0xf000 | Op::ACK).into(), 0x10, EQ; "data offset ignored")]
+  fn test_tcp_flags(ops: Ops<Bitmask>, mask: u32, op: stmt::Operator) -> anyhow::Result<()> {
+    let rules = tcp_flag_stmts(&ops)?;
+    let [stmt::Statement::Match(m)] = rules[0].as_slice() else {
+      panic!("expected a single TCP flag match");
+    };
+    let field = if mask <= 0xff {
+      make_payload_field("tcp", "flags")
+    } else {
+      make_payload_raw(expr::PayloadBase::TH, 96, 16)
+    };
+    let left = expr::Expression::BinaryOperation(Box::new(expr::BinaryOperation::AND(field, Number(mask))));
+    assert_eq!(m.left, left);
+    assert_eq!(m.op, op);
+    let expr::Expression::Named(expr::NamedExpression::Set(values)) = &m.right else {
+      panic!("expected a set of masked flags");
+    };
+    assert!(values.len() <= (1 << mask.count_ones()) / 2);
+    for flags in 0..=0xfff {
+      let listed = values.contains(&expr::SetItem::Element(Number(flags & mask)));
+      let matched = if op == EQ { listed } else { !listed };
+      assert_eq!(matched, ops.op(flags.into()), "{ops}, flags {flags:#x}");
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn test_tcp_flag_constant_conditions() {
+    for op in [Op::any(0), Op::any(0xf000), Op::all(0x1000 | Op::SYN)] {
+      assert!(matches!(tcp_flag_stmts(&op.into()), Err(Error::MatchNothing)));
+    }
+    let readable = make_match(stmt::Operator::GEQ, make_payload_field("tcp", "flags"), Number(0));
+    for op in [Op::all(0), Op::not_any(0xf000), Op::not_all(0x1000 | Op::SYN)] {
+      let rules = tcp_flag_stmts(&op.into()).unwrap();
+      assert_eq!(rules[0].as_slice(), std::slice::from_ref(&readable));
+    }
   }
 
   #[test_case(Op::any(Op::DONT_FRAG), &[(0x4000, 0x7fff)]; "DF")]
