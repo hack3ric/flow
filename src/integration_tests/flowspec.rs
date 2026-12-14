@@ -6,6 +6,7 @@ use crate::args::Cli;
 use crate::bgp::flow::Component::*;
 use crate::bgp::flow::{Flowspec, Op};
 use crate::bgp::route::{AsSegment, ExtCommunity, GlobalAdmin, Origin, RouteInfo, TrafficFilterAction};
+use crate::net::Afi::{Ipv4, Ipv6};
 use anyhow::Context;
 use clap::Parser;
 use macro_rules_attribute::apply;
@@ -20,43 +21,45 @@ async fn test_flow() -> anyhow::Result<()> {
   run_flowspec_route_test([
     (
       "flow4 { dst 10.0.0.0/8; length > 1024; }",
-      Flowspec::new_v4()
-        .with(DstPrefix("10.0.0.0/8".parse()?, 0))?
-        .with(PacketLen(Op::gt(1024).into()))?,
+      Flowspec::try_from_components(Ipv4, [
+        DstPrefix("10.0.0.0/8".parse()?, 0),
+        PacketLen(Op::gt(1024).into()),
+      ])?,
     ),
     (
       "flow4 { src 123.45.67.192/26; icmp type 3; icmp code >= 2 && < 13; }",
-      Flowspec::new_v4()
-        .with(SrcPrefix("123.45.67.192/26".parse()?, 0))?
-        .with(IcmpType(Op::eq(3).into()))?
-        .with(IcmpCode(Op::ge(2).and(Op::lt(13))))?,
+      Flowspec::try_from_components(Ipv4, [
+        SrcPrefix("123.45.67.192/26".parse()?, 0),
+        IcmpType(Op::eq(3).into()),
+        IcmpCode(Op::ge(2).and(Op::lt(13))),
+      ])?,
     ),
     (
       "flow4 { length >= 0; }",
-      Flowspec::new_v4().with(PacketLen(Op::ge(0).into()))?,
+      Flowspec::try_from_components(Ipv4, [PacketLen(Op::ge(0).into())])?,
     ),
     (
       "flow6 { dst fec0:1122:3344:5566:7788:99aa:bbcc:ddee/128;
                tcp flags 0x03/0x0f && !0/0xff || 0x33/0x33;
                dport = 6000;
                fragment !is_fragment || !first_fragment; }",
-      Flowspec::new_v6()
-        .with(DstPrefix("fec0:1122:3344:5566:7788:99aa:bbcc:ddee/128".parse()?, 0))?
-        .with(TcpFlags(
-          Op::all(0x3).and(Op::not_any(0xc)).and(Op::any(0xff)).or(Op::all(0x33)),
-        ))?
-        .with(DstPort(Op::eq(6000).into()))?
-        .with(Fragment(Op::not_any(0b10).or(Op::not_any(0b100))))?,
+      Flowspec::try_from_components(Ipv6, [
+        DstPrefix("fec0:1122:3344:5566:7788:99aa:bbcc:ddee/128".parse()?, 0),
+        TcpFlags(Op::all(0x3).and(Op::not_any(0xc)).and(Op::any(0xff)).or(Op::all(0x33))),
+        DstPort(Op::eq(6000).into()),
+        Fragment(Op::not_any(0b10).or(Op::not_any(0b100))),
+      ])?,
     ),
     (
       "flow6 { dst fd00::/8; label 0x8e5 || 0x8e6; }",
-      Flowspec::new_v6()
-        .with(DstPrefix("fd00::/8".parse()?, 0))?
-        .with(FlowLabel(Op::eq(0x8e5).or(Op::eq(0x8e6))))?,
+      Flowspec::try_from_components(Ipv6, [
+        DstPrefix("fd00::/8".parse()?, 0),
+        FlowLabel(Op::eq(0x8e5).or(Op::eq(0x8e6))),
+      ])?,
     ),
     (
       "flow6 { length >= 0; }",
-      Flowspec::new_v6().with(PacketLen(Op::ge(0).into()))?,
+      Flowspec::try_from_components(Ipv6, [PacketLen(Op::ge(0).into())])?,
     ),
   ])
   .await
@@ -81,9 +84,10 @@ async fn test_flow_attr() -> anyhow::Result<()> {
         bgp_ext_community.add((unknown 0x8006, 0, 0x453b8000));
         bgp_ext_community.add((unknown 0x010c, 172.20.0.1, 0));
       }",
-      Flowspec::new_v4()
-        .with(DstPrefix("10.0.0.0/8".parse()?, 0))?
-        .with(PacketLen(Op::gt(1024).into()))?,
+      Flowspec::try_from_components(Ipv4, [
+        DstPrefix("10.0.0.0/8".parse()?, 0),
+        PacketLen(Op::gt(1024).into()),
+      ])?,
       RouteInfo {
         as_path: smallvec_inline![AsSegment::Sequence(smallvec![1919810, 114514])],
         med: Some(123),
@@ -99,9 +103,10 @@ async fn test_flow_attr() -> anyhow::Result<()> {
       "flow6 { dst ::1.1.1.1/128 offset 96; next header 17; } {
         bgp_ext_community.add((unknown 0x8007, 0, 3));
       }",
-      Flowspec::new_v6()
-        .with(DstPrefix("::1.1.1.1/128".parse()?, 96))?
-        .with(Protocol(Op::eq(17).into()))?,
+      Flowspec::try_from_components(Ipv6, [
+        DstPrefix("::1.1.1.1/128".parse()?, 96),
+        Protocol(Op::eq(17).into()),
+      ])?,
       RouteInfo {
         ext_comm: tfa_to_ext_comm([TrafficAction { terminal: false, sample: true }]),
         ..route_info_default
@@ -117,11 +122,11 @@ async fn test_flow6_offset_bird_2_16() -> anyhow::Result<()> {
   run_flowspec_route_test([
     (
       "flow6 { dst ::1:1234:5678:9800:0/104 offset 60; }",
-      Flowspec::new_v6().with(DstPrefix("::1:1234:5678:9800:0/104".parse()?, 60))?,
+      Flowspec::try_from_components(Ipv6, [DstPrefix("::1:1234:5678:9800:0/104".parse()?, 60)])?,
     ),
     (
       "flow6 { src ::1:1234:5678:9800:0/104 offset 63; }",
-      Flowspec::new_v6().with(SrcPrefix("::1:1234:5678:9800:0/104".parse()?, 63))?,
+      Flowspec::try_from_components(Ipv6, [SrcPrefix("::1:1234:5678:9800:0/104".parse()?, 63)])?,
     ),
   ])
   .await

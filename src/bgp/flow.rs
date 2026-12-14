@@ -1,10 +1,9 @@
 use super::{Result, read_array, take_bytes};
 use crate::net::{Afi, IpPrefix, IpPrefixError, IpWithPrefix, IpWithPrefixErrorKind};
-use serde::{Deserialize, Serialize};
+use itertools::Itertools;
+use serde::{Deserialize, Deserializer, Serialize};
 use smallvec::{SmallVec, smallvec};
-use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Display, Formatter, Write};
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -13,37 +12,50 @@ use std::net::IpAddr;
 use strum::{EnumDiscriminants, FromRepr};
 use thiserror::Error;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Flowspec {
   afi: Afi,
-  inner: BTreeSet<ComponentStore>,
+  components: Box<[Component]>,
+}
+
+impl<'de> Deserialize<'de> for Flowspec {
+  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    #[derive(Deserialize)]
+    struct Repr {
+      afi: Afi,
+      components: Vec<Component>,
+    }
+
+    let Repr { afi, components } = Repr::deserialize(deserializer)?;
+    Self::try_from_components(afi, components).map_err(serde::de::Error::custom)
+  }
 }
 
 impl Flowspec {
-  pub fn new(afi: Afi) -> Self {
-    Self { afi, inner: Default::default() }
-  }
-  pub fn new_v4() -> Self {
-    Self::new(Afi::Ipv4)
-  }
-  pub fn new_v6() -> Self {
-    Self::new(Afi::Ipv6)
+  /// Construct a flowspec from components supplied in any order.
+  pub fn try_from_components(afi: Afi, components: impl IntoIterator<Item = Component>) -> Result<Self, FlowError> {
+    let mut components: Vec<_> = components.into_iter().collect();
+    components.sort_unstable_by_key(Component::kind);
+    Self::from_sorted_components(afi, components)
   }
 
-  pub fn insert(&mut self, c: Component) -> Result<(), FlowError> {
-    if !c.is_valid(self.afi) {
+  fn from_sorted_components(afi: Afi, components: Vec<Component>) -> Result<Self, FlowError> {
+    if components.is_empty() {
+      return Err(FlowError::Empty);
+    }
+    if components.iter().any(|c| !c.is_valid(afi)) {
       return Err(FlowError::Invalid);
     }
-    let kind = c.kind();
-    if !self.inner.insert(ComponentStore(c)) {
-      return Err(FlowError::Duplicate(kind));
+    // RFC 8955 Section 4.2 requires strictly increasing component types.
+    for pair in components.windows(2) {
+      let kind = pair[0].kind();
+      match kind.cmp(&pair[1].kind()) {
+        Ordering::Less => {}
+        Ordering::Equal => return Err(FlowError::Duplicate(kind)),
+        Ordering::Greater => return Err(FlowError::Unsorted),
+      }
     }
-    Ok(())
-  }
-
-  pub fn with(mut self, c: Component) -> Result<Self, FlowError> {
-    self.insert(c)?;
-    Ok(self)
+    Ok(Self { afi, components: components.into_boxed_slice() })
   }
 
   pub fn afi(&self) -> Afi {
@@ -56,24 +68,26 @@ impl Flowspec {
     self.afi == Afi::Ipv6
   }
 
+  pub fn components(&self) -> impl Iterator<Item = &Component> {
+    self.components.iter()
+  }
+
+  pub fn get(&self, kind: ComponentKind) -> Option<&Component> {
+    let index = self.components.binary_search_by_key(&kind, Component::kind).ok()?;
+    Some(&self.components[index])
+  }
+
   pub fn dst_prefix(&self) -> IpPrefix {
-    (self.inner)
-      .get(&ComponentKind::DstPrefix)
-      .and_then(|x| {
-        let Component::DstPrefix(pat, offset) = x.0 else {
-          unreachable!();
-        };
-        (offset == 0).then_some(pat)
-      })
-      .unwrap_or(match self.afi {
-        Afi::Ipv4 => IpPrefix::V4_ALL,
-        Afi::Ipv6 => IpPrefix::V6_ALL,
-      })
+    match self.get(ComponentKind::DstPrefix) {
+      Some(Component::DstPrefix(prefix, 0)) => *prefix,
+      _ if self.is_ipv4() => IpPrefix::V4_ALL,
+      _ => IpPrefix::V6_ALL,
+    }
   }
 
   pub fn write(&self, buf: &mut Vec<u8>) {
     let mut buf2 = Vec::new();
-    self.inner.iter().for_each(|c| c.0.write(&mut buf2));
+    self.components().for_each(|c| c.write(&mut buf2));
     let len: u16 = buf2.len().try_into().expect("flowspec length should fit in u16");
     assert!(len < 0xf000);
     if len < 240 {
@@ -97,33 +111,19 @@ impl Flowspec {
       let [second] = read_array(reader)?;
       u16::from_be_bytes([first & 0x0f, second])
     };
-    if len == 0 {
-      return Err(FlowError::Empty.into());
-    }
     let mut flow_reader = take_bytes(reader, len.into())?;
-    let mut spec = Self::new(afi);
+    let mut components = Vec::new();
     while !flow_reader.is_empty() {
-      let comp = Component::read(&mut flow_reader, afi)?;
-      if spec.inner.last().is_some_and(|prev| prev.0.kind() >= comp.kind()) {
-        return Err(FlowError::Unsorted.into());
-      }
-      spec.insert(comp)?;
+      components.push(Component::read(&mut flow_reader, afi)?);
     }
-    Ok(Some(spec))
+    Ok(Some(Self::from_sorted_components(afi, components)?))
   }
+
   pub fn read_v4(reader: &mut &[u8]) -> Result<Option<Self>> {
     Self::read(reader, Afi::Ipv4)
   }
   pub fn read_v6(reader: &mut &[u8]) -> Result<Option<Self>> {
     Self::read(reader, Afi::Ipv6)
-  }
-
-  pub fn components(&self) -> impl Iterator<Item = &Component> {
-    self.inner.iter().map(|c| &c.0)
-  }
-
-  pub fn component_set(&self) -> &BTreeSet<ComponentStore> {
-    &self.inner
   }
 }
 
@@ -139,29 +139,9 @@ impl Display for Flowspec {
       Afi::Ipv4 => f.write_str("flow4 { ")?,
       Afi::Ipv6 => f.write_str("flow6 { ")?,
     }
-    if let Some(ComponentStore(first)) = self.inner.first() {
-      write!(f, "{first}")?;
-    } else {
-      f.write_str("<empty>")?;
-    }
-    for ComponentStore(c) in self.inner.iter().skip(1) {
-      write!(f, "; {c}")?;
-    }
-    f.write_str(" }")
+    write!(f, "{} }}", self.components().format("; "))
   }
 }
-
-impl PartialEq for Flowspec {
-  fn eq(&self, other: &Self) -> bool {
-    // ComponentStore's PartialEq only compares kind, so manually implement
-    // instead
-    self.afi == other.afi
-      && self.inner.len() == other.inner.len()
-      && self.inner.iter().zip(other.inner.iter()).all(|(a, b)| a.0 == b.0)
-  }
-}
-
-impl Eq for Flowspec {}
 
 impl PartialOrd for Flowspec {
   fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -183,52 +163,7 @@ impl Ord for Flowspec {
     }
     // RFC 8955 Appendix A: after a shared sequence, the rule with more
     // components takes precedence over the one that ends here.
-    other.inner.len().cmp(&self.inner.len())
-  }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComponentStore(pub Component);
-
-impl PartialEq for ComponentStore {
-  fn eq(&self, other: &Self) -> bool {
-    self.0.kind() == other.0.kind()
-  }
-}
-
-impl Eq for ComponentStore {}
-
-impl PartialOrd for ComponentStore {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Ord for ComponentStore {
-  fn cmp(&self, other: &Self) -> Ordering {
-    self.0.kind().cmp(&other.0.kind())
-  }
-}
-
-impl Borrow<ComponentKind> for ComponentStore {
-  fn borrow(&self) -> &ComponentKind {
-    use Component::*;
-    use ComponentKind as CK;
-    match self.0 {
-      DstPrefix(..) => &CK::DstPrefix,
-      SrcPrefix(..) => &CK::SrcPrefix,
-      Protocol(..) => &CK::Protocol,
-      Port(..) => &CK::Port,
-      DstPort(..) => &CK::DstPort,
-      SrcPort(..) => &CK::SrcPort,
-      IcmpType(..) => &CK::IcmpType,
-      IcmpCode(..) => &CK::IcmpCode,
-      TcpFlags(..) => &CK::TcpFlags,
-      PacketLen(..) => &CK::PacketLen,
-      Dscp(..) => &CK::Dscp,
-      Fragment(..) => &CK::Fragment,
-      FlowLabel(..) => &CK::FlowLabel,
-    }
+    other.components.len().cmp(&self.components.len())
   }
 }
 
@@ -861,14 +796,18 @@ mod tests {
     use Component::*;
 
     let prefix: IpPrefix = dst.parse()?;
-    let fallback = Flowspec::new(prefix.afi()).with(DstPrefix(prefix, 0))?;
-    let udp = fallback.clone().with(Protocol(Op::eq(17).into()))?;
-    let specific = udp.clone().with(DstPort(Op::eq(5000).into()))?;
-    let tcp = fallback.clone().with(Protocol(Op::eq(6).into()))?;
+    let afi = prefix.afi();
+    let dst = DstPrefix(prefix, 0);
+    let protocol = Protocol(Op::eq(17).into());
+    let fallback = Flowspec::try_from_components(afi, [dst.clone()])?;
+    let udp = Flowspec::try_from_components(afi, [dst.clone(), protocol.clone()])?;
+    let specific = Flowspec::try_from_components(afi, [dst.clone(), protocol, DstPort(Op::eq(5000).into())])?;
+    let tcp = Flowspec::try_from_components(afi, [dst, Protocol(Op::eq(6).into())])?;
 
     assert!(specific < udp);
     assert!(udp < fallback);
     assert!(tcp < specific);
+    assert_ne!(tcp, udp);
     assert_eq!(specific.cmp(&specific), Ordering::Equal);
     Ok(())
   }
@@ -899,11 +838,54 @@ mod tests {
   }
 
   #[test]
+  fn reject_unordered_wire_components() {
+    let mut bytes = &[6, 5, 0x81, 80, 3, 0x81, 6][..];
+    assert!(matches!(
+      Flowspec::read_v4(&mut bytes),
+      Err(crate::bgp::Error::Flow(FlowError::Unsorted))
+    ));
+  }
+
+  #[test]
+  fn reject_duplicate_wire_components() {
+    let mut bytes = &[6, 3, 0x81, 6, 3, 0x81, 17][..];
+    assert!(matches!(
+      Flowspec::read_v4(&mut bytes),
+      Err(crate::bgp::Error::Flow(FlowError::Duplicate(ComponentKind::Protocol)))
+    ));
+  }
+
+  #[test]
+  fn reject_invalid_components() -> anyhow::Result<()> {
+    use Component::*;
+
+    assert!(matches!(
+      Flowspec::try_from_components(Afi::Ipv4, []),
+      Err(FlowError::Empty)
+    ));
+    let v4 = Component::SrcPrefixV4("10.0.0.0/8".parse()?);
+    assert!(matches!(
+      Flowspec::try_from_components(Afi::Ipv6, [v4]),
+      Err(FlowError::Invalid)
+    ));
+    let components = [
+      Protocol(Op::eq(6).into()),
+      DstPort(Op::eq(80).into()),
+      Protocol(Op::eq(17).into()),
+    ];
+    assert!(matches!(
+      Flowspec::try_from_components(Afi::Ipv4, components),
+      Err(FlowError::Duplicate(ComponentKind::Protocol))
+    ));
+    Ok(())
+  }
+
+  #[test]
   fn test_flowspec_boundaries() -> anyhow::Result<()> {
     // Two complete flowspecs, each with one protocol component.
     let mut bytes = &[3, 3, 0x81, 6, 3, 3, 0x81, 17][..];
     for protocol in [6, 17] {
-      let expected = Flowspec::new_v4().with(Component::Protocol(Op::eq(protocol).into()))?;
+      let expected = Flowspec::try_from_components(Afi::Ipv4, [Component::Protocol(Op::eq(protocol).into())])?;
       assert_eq!(Flowspec::read_v4(&mut bytes)?, Some(expected));
     }
     assert_eq!(Flowspec::read_v4(&mut bytes)?, None);
@@ -915,13 +897,13 @@ mod tests {
     use Component::*;
     use ComponentKind as CK;
 
-    let mut f = Flowspec::new_v6()
-      .with(DstPrefix("::1:1234:5678:9800:0/104".parse()?, 63))?
-      .with(DstPort(Op::ge(80).and(Op::le(443))))?
-      .with(TcpFlags(Op::all(Op::SYN | Op::ACK).into()))?;
-
-    f.insert(Component::SrcPrefixV4("10.0.0.0/8".parse()?))
-      .expect_err("IPv4 flowspec component should not be inserted to IPv6 flowspec");
+    // Programmatic construction accepts any order and writes canonical wire
+    // order.
+    let f = Flowspec::try_from_components(Afi::Ipv6, [
+      TcpFlags(Op::all(Op::SYN | Op::ACK).into()),
+      DstPrefix("::1:1234:5678:9800:0/104".parse()?, 63),
+      DstPort(Op::ge(80).and(Op::le(443))),
+    ])?;
 
     let mut buf = Vec::new();
     f.write(&mut buf);

@@ -529,7 +529,7 @@ async fn test_shutdown_with_external_jump() -> anyhow::Result<()> {
   let (kernel, name) = output_kernel(0xffff0150, Ipv4, "ip daddr 127.0.0.80").await?;
   let original = table_rules(Ipv4, &name).await?;
   let mut routes = Routes::new(KernelAdapter::Linux(Box::new(kernel)));
-  let spec = Flowspec::new_v4().with(Component::DstPort(Op::eq(1234).into()))?;
+  let spec = Flowspec::try_from_components(Ipv4, [Component::DstPort(Op::eq(1234).into())])?;
   let nlri = Nlri::new_flow(Ipv4, smallvec::smallvec![spec])?;
   let info = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);
   routes.commit(nlri, Rc::new(info)).await;
@@ -576,7 +576,7 @@ async fn test_ipv4_fragment_matching() -> anyhow::Result<()> {
       false, false, false, true, false,
     ]),
   ] {
-    let spec = Flowspec::new_v4().with(Component::Fragment(ops))?;
+    let spec = Flowspec::try_from_components(Ipv4, [Component::Fragment(ops)])?;
     let id = kernel.apply(&spec, None, &drop).await?;
     for (header, matched) in headers.into_iter().zip(expected) {
       packet[6..8].copy_from_slice(&header.to_be_bytes());
@@ -623,7 +623,7 @@ async fn test_ipv6_fragment_matching() -> anyhow::Result<()> {
       false, false, false, true, false,
     ]),
   ] {
-    let spec = Flowspec::new_v6().with(Component::Fragment(ops))?;
+    let spec = Flowspec::try_from_components(Ipv6, [Component::Fragment(ops)])?;
     let id = kernel.apply(&spec, None, &drop).await?;
     for (header, matched) in headers.into_iter().zip(expected) {
       packet[5] = if header.is_some() { 16 } else { 8 };
@@ -671,7 +671,7 @@ async fn test_transport_protocols() -> anyhow::Result<()> {
     (Component::TcpFlags(Op::not_any(Op::SYN).into()), &[6]),
     (Component::TcpFlags(Op::any(Op::SYN).into()), &[]),
   ] {
-    let spec = Flowspec::new_v4().with(component)?;
+    let spec = Flowspec::try_from_components(Ipv4, [component])?;
     let id = kernel.apply(&spec, None, &drop).await?;
     for protocol in [1, 6, 17, 132] {
       packet[9] = protocol;
@@ -694,7 +694,7 @@ async fn test_dscp_not_equal_zero() -> anyhow::Result<()> {
   let (mut kernel, name) = output_kernel(0xffff0130, Ipv4, &format!("ip daddr {dst}")).await?;
   let socket = tokio::net::UdpSocket::bind((dst, 0)).await?;
   let addr = socket.local_addr()?;
-  let spec = Flowspec::new_v4().with(Component::Dscp(Op::ne(0).into()))?;
+  let spec = Flowspec::try_from_components(Ipv4, [Component::Dscp(Op::ne(0).into())])?;
   let drop = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);
   kernel.apply(&spec, None, &drop).await?;
 
@@ -712,13 +712,13 @@ async fn test_withdraw_with_missing_rule() -> anyhow::Result<()> {
   use TrafficFilterAction::*;
   let table_id = 0xffff0465;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
-  let other = Flowspec::new_v4().with(Component::DstPort(Op::eq(80).into()))?;
+  let other = Flowspec::try_from_components(Ipv4, [Component::DstPort(Op::eq(80).into())])?;
   kernel.apply(&other, None, &RouteInfo::default()).await?;
   let original = table_rules(Ipv4, &name).await?;
 
   // A port match installs separate source and destination rules. Losing one
   // must not prevent withdrawal of the other or its optional action chain.
-  let spec = Flowspec::new_v4().with(Component::Port(Op::eq(443).into()))?;
+  let spec = Flowspec::try_from_components(Ipv4, [Component::Port(Op::eq(443).into())])?;
   for action in [
     TrafficRateBytes { desc: 0, rate: 0. },
     TrafficRateBytes { desc: 0, rate: 100. },
@@ -815,8 +815,8 @@ async fn test_failed_withdrawal_reserves_mark_until_retry() -> anyhow::Result<()
   let table = 0xffff01c0;
   let (mut kernel, handle, name) = redirect_kernel(table).await?;
   let link = create_dummy_link(&handle, "fd29::1/64".parse()?).await?;
-  let first = Flowspec::new_v6().with(Component::DstPort(Op::eq(80).into()))?;
-  let second = Flowspec::new_v6().with(Component::DstPort(Op::eq(443).into()))?;
+  let first = Flowspec::try_from_components(Ipv6, [Component::DstPort(Op::eq(80).into())])?;
+  let second = Flowspec::try_from_components(Ipv6, [Component::DstPort(Op::eq(443).into())])?;
   let old = kernel.apply(&first, None, &redirect_to("fd29::2".parse()?)).await?;
   let rules = table_rules(Ipv6, &name).await?;
   let chain = action_chain(&rules[&name][0].expr);
@@ -847,8 +847,8 @@ async fn test_failed_withdrawal_reserves_mark_until_retry() -> anyhow::Result<()
 #[apply(test_local!)]
 async fn test_rule_handles_are_scoped_to_family() -> anyhow::Result<()> {
   let (mut kernel, _, name) = redirect_kernel(0xffff00d0).await?;
-  let v4 = Flowspec::new_v4().with(Component::DstPrefix("192.0.2.0/24".parse()?, 0))?;
-  let v6 = Flowspec::new_v6().with(Component::DstPrefix("2001:db8::/32".parse()?, 0))?;
+  let v4 = Flowspec::try_from_components(Ipv4, [Component::DstPrefix("192.0.2.0/24".parse()?, 0)])?;
+  let v6 = Flowspec::try_from_components(Ipv6, [Component::DstPrefix("2001:db8::/32".parse()?, 0)])?;
   let info = redirect_to(Ipv6Addr::UNSPECIFIED);
   let first = kernel.apply(&v6, None, &info).await?;
   let second = kernel.apply(&v4, Some(&first), &info).await?;
@@ -917,10 +917,11 @@ async fn test_copy_packets() -> anyhow::Result<()> {
     let udp = UdpSocket::bind((local.parse::<IpAddr>()?, 0)).await?;
     let addr = udp.local_addr()?;
     // Both source and destination match the port. Only one copy should leave.
-    let spec = Flowspec::new(afi)
-      .with(Component::DstPrefix(addr.ip().into(), 0))?
-      .with(Component::Protocol(Op::eq(17).into()))?
-      .with(Component::Port(Op::eq(addr.port().into()).into()))?;
+    let spec = Flowspec::try_from_components(afi, [
+      Component::DstPrefix(addr.ip().into(), 0),
+      Component::Protocol(Op::eq(17).into()),
+      Component::Port(Op::eq(addr.port().into()).into()),
+    ])?;
     let copy = RedirectToIp { ip: target, copy: true };
     let drop = TrafficRatePackets { desc: 0, rate: 0. };
     let pass = kernel.apply(&spec, None, &with_actions([copy])).await?;
@@ -981,7 +982,7 @@ async fn test_copy_target_failover() -> anyhow::Result<()> {
   let table_id = 0xffff00f0;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
   let dst = "172.30.0.0/16";
-  let spec = Flowspec::new_v4().with(Component::DstPrefix(dst.parse()?, 0))?;
+  let spec = Flowspec::try_from_components(Ipv4, [Component::DstPrefix(dst.parse()?, 0)])?;
   let redirect = "198.18.15.2".parse()?;
   let backup = "198.18.16.2".parse()?;
   let preferred = "198.18.17.2".parse()?;
@@ -1077,7 +1078,7 @@ async fn test_copy_activation_failure_keeps_fallback() -> anyhow::Result<()> {
   use TrafficFilterAction::*;
   let table_id = 0xffff0100;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
-  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:10::/48".parse()?, 0))?;
+  let spec = Flowspec::try_from_components(Ipv6, [Component::DstPrefix("2001:db8:10::/48".parse()?, 0)])?;
   let target = "fd20::2".parse()?;
   let info = with_actions([
     RedirectToIp { ip: target, copy: true },
@@ -1121,7 +1122,7 @@ async fn test_port_alternatives_share_rate_limit(host: u8, rate: TrafficFilterAc
   let dst = matching.local_addr()?;
   let (mut kernel, name) = output_kernel(0xffff0160, Ipv4, &format!("ip daddr {ip}")).await?;
   let initial = table_rules(Ipv4, &name).await?;
-  let spec = Flowspec::new_v4().with(Component::Port(Op::eq(dst.port().into()).into()))?;
+  let spec = Flowspec::try_from_components(Ipv4, [Component::Port(Op::eq(dst.port().into()).into())])?;
   let id = kernel.apply(&spec, None, &with_actions([rate])).await?;
 
   // Drain the bucket through the destination port, allowing for the initial
@@ -1154,7 +1155,7 @@ async fn test_ipv6_fragment_rate_limits() -> anyhow::Result<()> {
   use TrafficFilterAction::*;
 
   let (mut kernel, _, name) = redirect_kernel(0xffff0170).await?;
-  let spec = Flowspec::new_v6().with(Component::Fragment(Op::not_any(Op::IS_FRAG).into()))?;
+  let spec = Flowspec::try_from_components(Ipv6, [Component::Fragment(Op::not_any(Op::IS_FRAG).into())])?;
   let info = with_actions([TrafficRateBytes { desc: 0, rate: 1500. }, TrafficRatePackets {
     desc: 0,
     rate: 10.,
@@ -1193,9 +1194,10 @@ async fn test_port_fallback_runs_once() -> anyhow::Result<()> {
   let matching = UdpSocket::bind((ip, 0)).await?;
   let other = UdpSocket::bind((ip, 0)).await?;
   let port = matching.local_addr()?.port();
-  let spec = Flowspec::new_v4()
-    .with(Component::DstPrefix(IpAddr::V4(ip).into(), 0))?
-    .with(Component::Port(Op::eq(port.into()).into()))?;
+  let spec = Flowspec::try_from_components(Ipv4, [
+    Component::DstPrefix(IpAddr::V4(ip).into(), 0),
+    Component::Port(Op::eq(port.into()).into()),
+  ])?;
   let info = RouteInfo {
     ext_comm: [
       RedirectToIp { ip: Ipv4Addr::UNSPECIFIED.into(), copy: false },
@@ -1246,10 +1248,11 @@ async fn test_byte_rate_fallback_bucket() -> anyhow::Result<()> {
   let (mut kernel, _) = hooked_kernel(0xffff0090).await?;
   let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await?;
   let addr = socket.local_addr()?;
-  let spec = Flowspec::new_v6()
-    .with(Component::DstPrefix(addr.ip().into(), 0))?
-    .with(Component::Protocol(Op::eq(17).into()))?
-    .with(Component::DstPort(Op::eq(addr.port().into()).into()))?;
+  let spec = Flowspec::try_from_components(Ipv6, [
+    Component::DstPrefix(addr.ip().into(), 0),
+    Component::Protocol(Op::eq(17).into()),
+    Component::DstPort(Op::eq(addr.port().into()).into()),
+  ])?;
   for rate in [0.01, 1000.125] {
     let mut info = redirect_to(Ipv6Addr::UNSPECIFIED);
     let action = TrafficFilterAction::TrafficRateBytes { desc: 0, rate };
@@ -1278,7 +1281,7 @@ async fn test_redirect_fractional_fallback_rates() -> anyhow::Result<()> {
   let table_id = 0xffff0080;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
   let link = create_dummy_link(&handle, "fd18::1/64".parse()?).await?;
-  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:8::/48".parse()?, 0))?;
+  let spec = Flowspec::try_from_components(Ipv6, [Component::DstPrefix("2001:db8:8::/48".parse()?, 0)])?;
   let mut info = redirect_to("fd18::2".parse()?);
   for action in [TrafficRateBytes { desc: 0, rate: 0.01 }, TrafficRatePackets {
     desc: 0,
@@ -1311,7 +1314,7 @@ async fn test_redirect_activation_retry() -> anyhow::Result<()> {
   let table_id = 0xffff0060;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
   let prefix: IpPrefix = "2001:db8:7::/48".parse()?;
-  let spec = Flowspec::new_v6().with(Component::DstPrefix(prefix, 0))?;
+  let spec = Flowspec::try_from_components(Ipv6, [Component::DstPrefix(prefix, 0)])?;
   kernel.apply(&spec, None, &redirect_to("fd14::2".parse()?)).await?;
   let initial = table_rules(Ipv6, &name).await?;
   let chain = action_chain(&initial[&name][0].expr);
@@ -1357,9 +1360,10 @@ async fn test_redirect_reachability() -> anyhow::Result<()> {
   let link = create_dummy_link(&handle, "203.0.113.254/24".parse()?).await?;
   let target: Ipv4Addr = "198.51.100.7".parse()?;
   let target_prefix = IpPrefix::from(IpAddr::V4(target));
-  let spec = Flowspec::new_v4()
-    .with(Component::DstPrefix("172.29.0.0/16".parse()?, 0))?
-    .with(Component::Port(Op::eq(443).into()))?;
+  let spec = Flowspec::try_from_components(Ipv4, [
+    Component::DstPrefix("172.29.0.0/16".parse()?, 0),
+    Component::Port(Op::eq(443).into()),
+  ])?;
   let info = RouteInfo {
     ext_comm: [
       RedirectToIp { ip: target.into(), copy: false },
@@ -1475,7 +1479,7 @@ async fn test_redirect_target_failover() -> anyhow::Result<()> {
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
   let link = create_dummy_link(&handle, "198.18.10.1/24".parse()?).await?;
   let dst = "172.30.0.0/16";
-  let spec = Flowspec::new_v4().with(Component::DstPrefix(dst.parse()?, 0))?;
+  let spec = Flowspec::try_from_components(Ipv4, [Component::DstPrefix(dst.parse()?, 0)])?;
   let mut info = RouteInfo::default();
   let backup = "198.18.10.2".parse::<Ipv4Addr>()?;
   let preferred = "198.18.11.2".parse::<Ipv4Addr>()?;
@@ -1569,7 +1573,7 @@ async fn test_failed_preferred_target_preserves_default_route() -> anyhow::Resul
   let preferred = "fd27::2".parse::<Ipv6Addr>()?;
   let info =
     with_actions([backup, preferred].map(|ip| TrafficFilterAction::RedirectToIp { ip: ip.into(), copy: false }));
-  let spec = Flowspec::new_v6().with(Component::DstPort(Op::eq(80).into()))?;
+  let spec = Flowspec::try_from_components(Ipv6, [Component::DstPort(Op::eq(80).into())])?;
   kernel.apply(&spec, None, &info).await?;
   let routes = get_ip_route(&handle, IpVersion::V6, table_id).await?;
   assert_eq!(routes.len(), 1);
@@ -1617,7 +1621,7 @@ async fn test_redirect_target_mixed_families() -> anyhow::Result<()> {
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
   let link4 = create_dummy_link(&handle, "198.18.12.1/24".parse()?).await?;
   let dst = "172.31.0.0/16";
-  let spec = Flowspec::new_v4().with(Component::DstPrefix(dst.parse()?, 0))?;
+  let spec = Flowspec::try_from_components(Ipv4, [Component::DstPrefix(dst.parse()?, 0)])?;
   let v4: Ipv4Addr = "198.18.12.2".parse()?;
   let v6: Ipv6Addr = "fd19::2".parse()?;
   let info = with_actions([
@@ -1666,7 +1670,7 @@ async fn test_ipv4_redirect_via_ipv6_gateway() -> anyhow::Result<()> {
     .build();
   handle.route().add(route).execute().await?;
 
-  let spec = Flowspec::new_v4().with(Component::DstPrefix("192.0.2.0/24".parse()?, 0))?;
+  let spec = Flowspec::try_from_components(Ipv4, [Component::DstPrefix("192.0.2.0/24".parse()?, 0)])?;
   kernel.apply(&spec, None, &redirect_to(target)).await?;
   let routes = get_ip_route(&handle, IpVersion::V4, table_id).await?;
   assert_eq!(routes.len(), 1);
@@ -1699,7 +1703,7 @@ async fn test_redirect_refresh_failure() -> anyhow::Result<()> {
   let first = "2001:db8:5::/48";
   let second = "2001:db8:6::/48";
   for (prefix, target) in [(first, "fd13::2"), (second, "fd13::102")] {
-    let spec = Flowspec::new_v6().with(Component::DstPrefix(prefix.parse()?, 0))?;
+    let spec = Flowspec::try_from_components(Ipv6, [Component::DstPrefix(prefix.parse()?, 0)])?;
     let mut info = redirect_to(target.parse()?);
     let drop = TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 0. };
     info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
@@ -1738,7 +1742,7 @@ async fn test_redirect_refresh_failure() -> anyhow::Result<()> {
 async fn test_invalid_redirect_keeps_drop() -> anyhow::Result<()> {
   let (mut kernel, handle, name) = redirect_kernel(0xffff0040).await?;
   let link = create_dummy_link(&handle, "fd11::1/64".parse()?).await?;
-  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:4::/48".parse()?, 0))?;
+  let spec = Flowspec::try_from_components(Ipv6, [Component::DstPrefix("2001:db8:4::/48".parse()?, 0)])?;
   for (target, copy) in ["::", "::1", "ff02::1", "fd11::1", "fd12::1"]
     .into_iter()
     .cartesian_product([false, true])
@@ -1767,8 +1771,8 @@ async fn test_failed_route_preserves_table_reuse() -> anyhow::Result<()> {
   let table_id = 0xffff0010;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
   let link = create_dummy_link(&handle, "fd10::1/64".parse()?).await?;
-  let first = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:1::/48".parse()?, 0))?;
-  let second = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:2::/48".parse()?, 0))?;
+  let first = Flowspec::try_from_components(Ipv6, [Component::DstPrefix("2001:db8:1::/48".parse()?, 0)])?;
+  let second = Flowspec::try_from_components(Ipv6, [Component::DstPrefix("2001:db8:2::/48".parse()?, 0)])?;
   let mut valid = redirect_to("fd10::2".parse()?);
   let drop = TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 0. };
   valid.ext_comm.insert(drop.into_ext_comm().left().unwrap());
@@ -1849,7 +1853,7 @@ async fn test_reset_existing_redirect_table() -> anyhow::Result<()> {
     .build();
   handle.route().add(stale).execute().await?;
 
-  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:23::/48".parse()?, 0))?;
+  let spec = Flowspec::try_from_components(Ipv6, [Component::DstPrefix("2001:db8:23::/48".parse()?, 0)])?;
   let info = redirect_to("fd23::2".parse()?);
   let id = kernel.apply(&spec, None, &info).await?;
   let parent = get_nft_stmts(Ipv6, &name, &name).await?;
@@ -1886,7 +1890,7 @@ async fn test_partial_policy_rule_failure() -> anyhow::Result<()> {
   let table_id = 0xffff0020;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
   kernel.fail_next_ipv6_rule_install()?;
-  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:3::/48".parse()?, 0))?;
+  let spec = Flowspec::try_from_components(Ipv6, [Component::DstPrefix("2001:db8:3::/48".parse()?, 0)])?;
   let link = create_dummy_link(&handle, "fd12:3::1/64".parse()?).await?;
   // An unreachable copy candidate still needs to observe rule changes.
   let info = with_actions([
@@ -1918,7 +1922,7 @@ async fn test_partial_policy_rule_failure() -> anyhow::Result<()> {
 async fn test_withdraw_pending_redirect() -> anyhow::Result<()> {
   let table_id = 0xffff00a0;
   let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
-  let spec = Flowspec::new_v6().with(Component::DstPrefix("2001:db8:9::/48".parse()?, 0))?;
+  let spec = Flowspec::try_from_components(Ipv6, [Component::DstPrefix("2001:db8:9::/48".parse()?, 0)])?;
   let mut info = redirect_to("fd24::2".parse()?);
   let drop = TrafficFilterAction::TrafficRateBytes { desc: 0, rate: 0. };
   info.ext_comm.insert(drop.into_ext_comm().left().unwrap());
@@ -1945,7 +1949,7 @@ async fn test_rescan_overlapping_redirects() -> anyhow::Result<()> {
   let other = create_dummy_link(&handle, "fd2a::1/64".parse()?).await?;
   // Both redirects need a default route, so they must use different tables.
   for (port, target) in [(80, "fd25::2"), (443, "fd2a::2")] {
-    let spec = Flowspec::new_v6().with(Component::DstPort(Op::eq(port).into()))?;
+    let spec = Flowspec::try_from_components(Ipv6, [Component::DstPort(Op::eq(port).into())])?;
     kernel.apply(&spec, None, &redirect_to(target.parse()?)).await?;
   }
   let first = get_ip_route(&handle, IpVersion::V6, table).await?;

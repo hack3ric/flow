@@ -552,7 +552,7 @@ mod tests {
     let mut routes = Routes::new(KernelAdapter::Noop);
     let prefix = "192.0.2.0/24".parse()?;
     let next_hop = NextHop::V4(Ipv4Addr::new(192, 0, 2, 1));
-    let spec = Flowspec::new_v4().with(Component::DstPrefix(prefix, 0))?;
+    let spec = Flowspec::try_from_components(Afi::Ipv4, [Component::DstPrefix(prefix, 0)])?;
     let unicast = Nlri::new_route(Afi::Ipv4, [prefix].into(), Some(next_hop))?;
     let flow = Nlri::new_flow(Afi::Ipv4, smallvec::smallvec![spec.clone()])?;
     let info = Rc::new(RouteInfo { origin: Origin::Igp, local_pref: Some(100), ..Default::default() });

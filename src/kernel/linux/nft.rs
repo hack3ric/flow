@@ -239,10 +239,10 @@ impl Flowspec {
   pub(super) fn to_nft_stmts(&self) -> Result<impl Iterator<Item = Result<StatementBranch<'static>>> + '_> {
     use ComponentKind as CK;
 
-    let set = self.component_set();
-    let tcp_flags = set.contains(&CK::TcpFlags);
-    let icmp = set.contains(&CK::IcmpType) || set.contains(&CK::IcmpCode);
-    let ports = set.contains(&CK::Port) || set.contains(&CK::DstPort) || set.contains(&CK::SrcPort);
+    let has = |kind| self.get(kind).is_some();
+    let tcp_flags = has(CK::TcpFlags);
+    let icmp = has(CK::IcmpType) || has(CK::IcmpCode);
+    let ports = has(CK::Port) || has(CK::DstPort) || has(CK::SrcPort);
     let (transport, protocols): (_, &[u64]) = match (tcp_flags, icmp, ports) {
       (false, false, false) => (Transport::Unknown, &[]),
       (false, false, true) => (Transport::Unknown, &[6, 17]),
@@ -256,7 +256,7 @@ impl Flowspec {
     // value (RFC 8955 Sections 4.2.2.4 to 4.2.2.9, RFC 8956 Sections 3.4 and
     // 3.5).
     let protocol_guard = if !protocols.is_empty() {
-      let protocol = set.get(&CK::Protocol).map(|c| &c.0);
+      let protocol = self.get(CK::Protocol);
       let allowed = protocols
         .iter()
         .copied()
@@ -917,13 +917,12 @@ mod tests {
   #[test_case(Some(Component::TcpFlags(Op::all(0).into())), &[6]; "unrestricted TCP flags")]
   fn test_port_protocol(component: Option<Component>, expected: &[u64]) -> anyhow::Result<()> {
     // Full port ranges simplify away, but the protocol restriction must remain.
-    let mut spec = Flowspec::new_v6()
-      .with(Component::Port(Op::ge(0).into()))?
-      .with(Component::DstPort(Op::ge(0).into()))?
-      .with(Component::SrcPort(Op::ge(0).into()))?;
-    if let Some(component) = component {
-      spec.insert(component)?;
-    }
+    let ports = [
+      Component::Port(Op::ge(0).into()),
+      Component::DstPort(Op::ge(0).into()),
+      Component::SrcPort(Op::ge(0).into()),
+    ];
+    let spec = Flowspec::try_from_components(Afi::Ipv6, ports.into_iter().chain(component))?;
     let branches = spec.to_nft_stmts()?.collect::<Result<Vec<_>>>()?;
     let protocols = ranges_to_expr(expected.iter().map(|&p| p..=p).collect(), 0xff)?;
     let guard = make_match(stmt::Operator::EQ, make_meta(expr::MetaKey::L4proto), protocols);
@@ -943,10 +942,8 @@ mod tests {
     protocol: Option<Ops<Numeric>>,
     expected: u32,
   ) -> anyhow::Result<()> {
-    let mut spec = Flowspec::new_v6().with(component)?;
-    if let Some(ops) = protocol {
-      spec.insert(Component::Protocol(ops))?;
-    }
+    let components = std::iter::once(component).chain(protocol.map(Component::Protocol));
+    let spec = Flowspec::try_from_components(Afi::Ipv6, components)?;
     let branches = spec.to_nft_stmts()?.collect::<Result<Vec<_>>>()?;
     let guard = make_match(stmt::Operator::EQ, make_meta(expr::MetaKey::L4proto), Number(expected));
     assert_eq!(branches.len(), 1);
@@ -958,9 +955,7 @@ mod tests {
   #[test_case(Component::TcpFlags(Op::all(0).into()), 6; "TCP flags")]
   #[test_case(Component::IcmpCode(Op::ge(0).into()), 1; "ICMP code")]
   fn test_excluded_transport(component: Component, excluded: u64) -> anyhow::Result<()> {
-    let spec = Flowspec::new_v4()
-      .with(Component::Protocol(Op::ne(excluded).into()))?
-      .with(component)?;
+    let spec = Flowspec::try_from_components(Afi::Ipv4, [Component::Protocol(Op::ne(excluded).into()), component])?;
     assert!(matches!(spec.to_nft_stmts(), Err(Error::MatchNothing)));
     Ok(())
   }
@@ -968,9 +963,7 @@ mod tests {
   #[test_case(Component::Protocol(Op::eq(132).into()); "SCTP")]
   #[test_case(Component::IcmpType(Op::eq(8).into()); "ICMP type")]
   fn test_incompatible_port_protocol(component: Component) -> anyhow::Result<()> {
-    let spec = Flowspec::new_v4()
-      .with(component)?
-      .with(Component::DstPort(Op::eq(80).into()))?;
+    let spec = Flowspec::try_from_components(Afi::Ipv4, [component, Component::DstPort(Op::eq(80).into())])?;
     assert!(matches!(spec.to_nft_stmts(), Err(Error::MatchNothing)));
     Ok(())
   }
