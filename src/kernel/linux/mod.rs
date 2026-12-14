@@ -1,7 +1,7 @@
 pub(crate) mod nft;
 
 use super::rtnl::{RouteEntry, RtNetlink, RtNetlinkArgs};
-use super::{Error, Kernel, KernelEvent, Result};
+use super::{Error, KernelEvent, Result};
 use crate::bgp::flow::Flowspec;
 use crate::bgp::route::RouteInfo;
 use crate::net::Afi;
@@ -185,17 +185,13 @@ impl Linux {
       rate_chains: BTreeMap::new(),
     })
   }
-}
 
-impl Kernel for Linux {
-  type Handle = LinuxHandle;
-
-  async fn apply(
+  pub async fn apply(
     &mut self,
     spec: &Flowspec,
-    before: Option<&Self::Handle>,
+    before: Option<&LinuxHandle>,
     info: &RouteInfo<'_>,
-  ) -> Result<Self::Handle> {
+  ) -> Result<LinuxHandle> {
     let afi = spec.afi();
     let nft = self.nft(afi);
     let before = before.filter(|h| h.afi == afi).and_then(|h| h.rules.first().copied());
@@ -276,7 +272,7 @@ impl Kernel for Linux {
     Ok(handle)
   }
 
-  async fn remove(&mut self, handle: &Self::Handle) {
+  pub async fn remove(&mut self, handle: &LinuxHandle) {
     let mut withdrawal = self
       .withdrawals
       .remove(handle)
@@ -310,7 +306,7 @@ impl Kernel for Linux {
     }
   }
 
-  async fn next_event(&mut self) -> KernelEvent {
+  pub async fn next_event(&mut self) -> KernelEvent {
     match &mut self.rtnl {
       Some(rtnl) => rtnl.next_event().await,
       None => match self.retry_at {
@@ -323,7 +319,7 @@ impl Kernel for Linux {
     }
   }
 
-  async fn process(&mut self, event: KernelEvent) -> Result<()> {
+  pub async fn process(&mut self, event: KernelEvent) -> Result<()> {
     if event == KernelEvent::Rescan {
       self.retry_withdrawals().await;
     }
@@ -349,7 +345,7 @@ impl Kernel for Linux {
     first_error.map_or(Ok(()), Err)
   }
 
-  async fn terminate(mut self) {
+  pub async fn terminate(mut self) {
     self.retry_withdrawals().await;
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();

@@ -1,6 +1,6 @@
 use super::flow::Flowspec;
 use super::nlri::{NextHop, Nlri, NlriContent};
-use crate::kernel::{self, Kernel, KernelAdapter, KernelHandle};
+use crate::kernel::{self, Kernel, KernelHandle};
 use crate::net::IpPrefix;
 use either::Either;
 use itertools::Itertools;
@@ -26,11 +26,11 @@ pub struct RouteTable {
 #[derive(Debug)]
 pub struct Routes {
   pub(super) table: RouteTable,
-  kernel: KernelAdapter,
+  kernel: Kernel,
 }
 
 impl Routes {
-  pub fn new(kernel: KernelAdapter) -> Self {
+  pub fn new(kernel: Kernel) -> Self {
     Self { table: RouteTable::default(), kernel }
   }
 
@@ -97,7 +97,7 @@ impl Routes {
 
   pub async fn terminate(&mut self) {
     self.withdraw_all().await;
-    mem::replace(&mut self.kernel, KernelAdapter::Noop).terminate().await;
+    mem::replace(&mut self.kernel, Kernel::Noop).terminate().await;
   }
 }
 
@@ -549,7 +549,7 @@ mod tests {
 
   #[tokio::test]
   async fn route_table_round_trip() -> anyhow::Result<()> {
-    let mut routes = Routes::new(KernelAdapter::Noop);
+    let mut routes = Routes::new(Kernel::Noop);
     let prefix = "192.0.2.0/24".parse()?;
     let next_hop = NextHop::V4(Ipv4Addr::new(192, 0, 2, 1));
     let spec = Flowspec::try_from_components(Afi::Ipv4, [Component::DstPrefix(prefix, 0)])?;

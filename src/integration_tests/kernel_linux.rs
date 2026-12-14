@@ -524,11 +524,10 @@ async fn test_restart_clears_stale_marks() -> anyhow::Result<()> {
 async fn test_shutdown_with_external_jump() -> anyhow::Result<()> {
   use crate::bgp::nlri::Nlri;
   use crate::bgp::route::Routes;
-  use crate::kernel::KernelAdapter;
 
   let (kernel, name) = output_kernel(0xffff0150, Ipv4, "ip daddr 127.0.0.80").await?;
   let original = table_rules(Ipv4, &name).await?;
-  let mut routes = Routes::new(KernelAdapter::Linux(Box::new(kernel)));
+  let mut routes = Routes::new(Kernel::Linux(Box::new(kernel)));
   let spec = Flowspec::try_from_components(Ipv4, [Component::DstPort(Op::eq(1234).into())])?;
   let nlri = Nlri::new_flow(Ipv4, smallvec::smallvec![spec])?;
   let info = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);

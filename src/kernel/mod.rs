@@ -11,11 +11,12 @@ pub use linux::*;
 #[cfg(rtnetlink_supported)]
 mod rtnl;
 
+use crate::args::RunArgs;
 use crate::bgp::flow::Flowspec;
 use crate::bgp::route::RouteInfo;
 use crate::net::{Afi, IpPrefix};
 use serde::{Deserialize, Serialize};
-use std::future::{Future, pending, ready};
+use std::future::pending;
 use strum::Display;
 use thiserror::Error;
 
@@ -27,73 +28,47 @@ pub enum KernelEvent {
   Rescan,
 }
 
-/// Interface between BGP flowspec and the OS.
-pub trait Kernel: Sized {
-  /// Type representing a flowspec's counterpart in kernel.
-  type Handle: Eq + Ord;
-
-  /// Apply a flowspec to kernel.
-  fn apply(
-    &mut self,
-    spec: &Flowspec,
-    before: Option<&Self::Handle>,
-    info: &RouteInfo<'_>,
-  ) -> impl Future<Output = Result<Self::Handle>>;
-
-  /// Remove a flowspec from kernel using previously returned handle.
-  fn remove(&mut self, handle: &Self::Handle) -> impl Future<Output = ()>;
-
-  /// Wait for a notification or timer. This wait can be cancelled by select!.
-  fn next_event(&mut self) -> impl Future<Output = KernelEvent> {
-    pending()
-  }
-
-  /// Apply kernel changes after the event has been selected.
-  fn process(&mut self, event: KernelEvent) -> impl Future<Output = Result<()>>;
-
-  /// Drops the kernel interface and do asynchronous cleanups.
-  fn terminate(self) -> impl Future<Output = ()> {
-    ready(())
-  }
-}
-
-/// Adapter of different `Kernel` implementations.
+/// Kernel backend for the current session.
 #[derive(Debug)]
-pub enum KernelAdapter {
-  /// Do nothing.
+pub enum Kernel {
+  /// Dry-run mode or an unsupported platform.
   Noop,
 
-  /// Linux implementation, using nftables and rtnetlink.
   #[cfg(linux)]
   Linux(Box<Linux>),
 }
 
-impl KernelAdapter {
-  #[cfg(linux)]
-  pub async fn linux(args: KernelArgs) -> Result<Self> {
-    Ok(Self::Linux(Box::new(Linux::new(args).await?)))
+#[cfg_attr(not(linux), allow(unused_variables))]
+impl Kernel {
+  pub async fn new(config: &RunArgs) -> Result<Self> {
+    #[cfg(linux)]
+    if !config.dry_run {
+      return Ok(Self::Linux(Box::new(Linux::new(config.kernel.clone()).await?)));
+    }
+    Ok(Self::Noop)
   }
-}
 
-impl Kernel for KernelAdapter {
-  type Handle = KernelHandle;
-
-  async fn apply(
+  pub async fn apply(
     &mut self,
-    _spec: &Flowspec,
-    _before: Option<&Self::Handle>,
-    _info: &RouteInfo<'_>,
-  ) -> Result<Self::Handle> {
+    spec: &Flowspec,
+    before: Option<&KernelHandle>,
+    info: &RouteInfo<'_>,
+  ) -> Result<KernelHandle> {
     match self {
       Self::Noop => Ok(KernelHandle::Noop),
       #[cfg(linux)]
-      Self::Linux(linux) => Ok(KernelHandle::Linux(
-        linux.apply(_spec, _before.map(|l| l.as_linux().unwrap()), _info).await?,
-      )),
+      Self::Linux(linux) => {
+        let before = match before {
+          None => None,
+          Some(KernelHandle::Linux(handle)) => Some(handle),
+          Some(KernelHandle::Noop) => panic!("handle mismatch"),
+        };
+        linux.apply(spec, before, info).await.map(KernelHandle::Linux)
+      }
     }
   }
 
-  async fn remove(&mut self, handle: &Self::Handle) {
+  pub async fn remove(&mut self, handle: &KernelHandle) {
     match (self, handle) {
       (Self::Noop, KernelHandle::Noop) => {}
       #[cfg(linux)]
@@ -103,7 +78,8 @@ impl Kernel for KernelAdapter {
     }
   }
 
-  async fn next_event(&mut self) -> KernelEvent {
+  /// Wait for a notification or timer. This wait can be cancelled by select!.
+  pub async fn next_event(&mut self) -> KernelEvent {
     match self {
       Self::Noop => pending().await,
       #[cfg(linux)]
@@ -111,15 +87,16 @@ impl Kernel for KernelAdapter {
     }
   }
 
-  async fn process(&mut self, _event: KernelEvent) -> Result<()> {
+  /// Apply kernel changes after the event has been selected.
+  pub async fn process(&mut self, event: KernelEvent) -> Result<()> {
     match self {
       Self::Noop => Ok(()),
       #[cfg(linux)]
-      Self::Linux(linux) => linux.process(_event).await,
+      Self::Linux(linux) => linux.process(event).await,
     }
   }
 
-  async fn terminate(self) {
+  pub async fn terminate(self) {
     match self {
       Self::Noop => {}
       #[cfg(linux)]
@@ -135,17 +112,7 @@ pub enum KernelHandle {
 
   #[cfg(linux)]
   #[strum(to_string = "{0:?}")]
-  Linux(<Linux as Kernel>::Handle),
-}
-
-impl KernelHandle {
-  #[cfg(linux)]
-  pub fn as_linux(&self) -> Option<&<Linux as Kernel>::Handle> {
-    match self {
-      KernelHandle::Linux(linux) => Some(linux),
-      _ => None,
-    }
-  }
+  Linux(LinuxHandle),
 }
 
 #[derive(Debug, Error)]

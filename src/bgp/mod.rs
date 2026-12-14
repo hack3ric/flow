@@ -4,7 +4,7 @@ pub mod nlri;
 pub mod route;
 
 use crate::args::RunArgs;
-use crate::kernel::{self, KernelAdapter};
+use crate::kernel::{self, Kernel};
 use crate::net::{Afi, IpPrefixError, IpPrefixErrorKind};
 use State::*;
 use either::Either;
@@ -68,15 +68,7 @@ pub struct Session<S: AsyncRead + AsyncWrite + Unpin> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
   pub async fn new(config: RunArgs, #[cfg(test)] event_tx: mpsc::Sender<TestEvent>) -> Result<Self> {
-    let kernel = if config.dry_run {
-      KernelAdapter::Noop
-    } else {
-      #[cfg(linux)]
-      let result = KernelAdapter::linux(config.kernel.clone()).await?;
-      #[cfg(not(kernel_supported))]
-      let result = KernelAdapter::Noop;
-      result
-    };
+    let kernel = Kernel::new(&config).await?;
     Ok(Self {
       config,
       state: Active,
