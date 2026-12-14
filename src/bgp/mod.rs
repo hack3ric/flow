@@ -175,7 +175,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
     match event {
       SessionEvent::Message(frame) => match &mut self.state {
-        OpenSent { stream, .. } => match Message::parse(&frame, stream).await? {
+        OpenSent { stream, .. } => match Message::parse_and_notify(&frame, stream).await? {
           Message::Open(remote_open) => {
             if !remote_open.bgp_mp.contains(&(Afi::Ipv4 as _, NlriKind::Flow as _))
               && !remote_open.bgp_mp.contains(&(Afi::Ipv6 as _, NlriKind::Flow as _))
@@ -201,7 +201,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
           }
           other => bad_type(other, stream).await?,
         },
-        OpenConfirm { stream, .. } => match Message::parse(&frame, stream).await? {
+        OpenConfirm { stream, .. } => match Message::parse_and_notify(&frame, stream).await? {
           Message::Keepalive => {
             replace_with_or_abort(&mut self.state, |this| {
               let OpenConfirm { stream, remote_open, mut timers } = this else {
@@ -214,7 +214,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
           }
           other => bad_type(other, stream).await?,
         },
-        Established { stream, timers, .. } => match Message::parse(&frame, stream).await {
+        Established { stream, timers, .. } => match Message::parse_and_notify(&frame, stream).await {
           Ok(Message::Update(msg)) => {
             if let Some(timers) = timers {
               timers.update_hold();
@@ -397,6 +397,18 @@ impl StateView<'_> {
 
 // Utilities
 
+fn take_bytes<'a>(input: &mut &'a [u8], len: usize) -> io::Result<&'a [u8]> {
+  let (bytes, rest) = input.split_at_checked(len).ok_or(io::ErrorKind::UnexpectedEof)?;
+  *input = rest;
+  Ok(bytes)
+}
+
+fn read_array<const N: usize>(input: &mut &[u8]) -> io::Result<[u8; N]> {
+  let (bytes, rest) = input.split_first_chunk().ok_or(io::ErrorKind::UnexpectedEof)?;
+  *input = rest;
+  Ok(*bytes)
+}
+
 #[inline]
 fn extend_with_u8_len<F: FnOnce(&mut Vec<u8>)>(buf: &mut Vec<u8>, extend: F) {
   let len_pos = buf.len();
@@ -480,7 +492,11 @@ mod tests {
     let addr = "[::1]:179".parse()?;
     let (stream, mut peer) = duplex(1024);
     session.accept(stream, addr).await?;
-    assert!(matches!(Message::read_raw(&mut peer).await?, Message::Open(_)));
+    let mut reader = MessageReader::default();
+    assert!(matches!(
+      Message::parse(&reader.read_frame(&mut peer).await?)?,
+      Message::Open(_)
+    ));
 
     // Neither a partial OPEN nor cancellation by the daemon's select loop
     // should restart the four-minute deadline.
@@ -492,7 +508,7 @@ mod tests {
       Err(Error::Notification(Notification::HoldTimerExpired))
     ));
     assert!(matches!(
-      Message::read_raw(&mut peer).await?,
+      Message::parse(&reader.read_frame(&mut peer).await?)?,
       Message::Notification(Notification::HoldTimerExpired)
     ));
     assert!(matches!(session.state(), Active));
@@ -537,7 +553,11 @@ mod tests {
     let event = session.next_event().await;
     session.handle_event(event).await?;
     assert!(matches!(session.state(), Established { .. }));
-    assert!(matches!(Message::read_raw(&mut peer).await?, Message::Keepalive));
+    let mut reader = MessageReader::default();
+    assert!(matches!(
+      Message::parse(&reader.read_frame(&mut peer).await?)?,
+      Message::Keepalive
+    ));
 
     // The refreshed hold deadline (t=15) comes before the next keepalive
     // (t=16).

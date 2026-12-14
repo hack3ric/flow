@@ -1,14 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt::{self, Debug, Display, Formatter};
-use std::io;
-use std::io::ErrorKind::UnexpectedEof;
+use std::io::{self, Read};
 use std::net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::ParseIntError;
 use std::str::FromStr;
 use strum::FromRepr;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// <https://www.iana.org/assignments/address-family-numbers/address-family-numbers.xhtml>
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, FromRepr, Serialize, Deserialize)]
@@ -253,44 +251,30 @@ impl IpPrefix {
     }
   }
 
-  pub async fn read<R: AsyncRead + Unpin>(reader: &mut R, afi: Afi) -> Result<Option<(Self, u8)>, IpPrefixError> {
+  pub fn read(reader: &mut &[u8], afi: Afi) -> Result<Self, IpPrefixError> {
     match afi {
-      Afi::Ipv4 => Self::read_v4(reader).await,
-      Afi::Ipv6 => Self::read_v6(reader).await,
+      Afi::Ipv4 => Self::read_generic::<32, 4, _>(reader, IpAddr::V4),
+      Afi::Ipv6 => Self::read_generic::<128, 16, _>(reader, IpAddr::V6),
     }
   }
 
-  pub async fn read_v4<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<(Self, u8)>, IpPrefixError> {
-    Self::read_generic::<32, 4, _, _>(reader, IpAddr::V4).await
-  }
-
-  pub async fn read_v6<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<(Self, u8)>, IpPrefixError> {
-    Self::read_generic::<128, 16, _, _>(reader, IpAddr::V6).await
-  }
-
-  async fn read_generic<const L: u8, const M: usize, T, R>(
-    reader: &mut R,
+  fn read_generic<const L: u8, const M: usize, T: From<[u8; M]>>(
+    reader: &mut &[u8],
     ctor: fn(T) -> IpAddr,
-  ) -> Result<Option<(Self, u8)>, IpPrefixError>
-  where
-    T: From<[u8; M]>,
-    R: AsyncRead + Unpin,
-  {
-    let len = match reader.read_u8().await {
-      Ok(len) => len,
-      Err(error) if error.kind() == UnexpectedEof => return Ok(None),
-      Err(error) => return Err(error.into()),
-    };
+  ) -> Result<Self, IpPrefixError> {
+    let mut length = [0];
+    reader.read_exact(&mut length)?;
+    let [len] = length;
     if len > L {
       return Err(IpPrefixError { kind: IpWithPrefixErrorKind::PrefixLenTooLong(len, L).into(), value: None });
     }
     let mut buf = [0; M];
     let prefix_bytes = len.div_ceil(8);
-    reader.read_exact(&mut buf[0..prefix_bytes.into()]).await?;
+    reader.read_exact(&mut buf[..prefix_bytes.into()])?;
     let inner = IpWithPrefix { addr: ctor(buf.into()), prefix_len: len };
     let result = inner.prefix();
     if result.inner == inner {
-      Ok(Some((result, prefix_bytes + 1)))
+      Ok(result)
     } else {
       Err(IpPrefixError { kind: IpPrefixErrorKind::TrailingBitsNonZero, value: None })
     }

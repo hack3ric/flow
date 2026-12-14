@@ -1,13 +1,12 @@
 use super::nlri::{NextHop, Nlri, NlriContent, NlriKind};
 use super::route::{AsSegment, AsSegmentKind, Origin, RouteInfo};
-use super::{Result, extend_with_u16_len};
-use crate::bgp::extend_with_u8_len;
+use super::{Result, extend_with_u8_len, extend_with_u16_len, read_array, take_bytes};
 use crate::bgp::route::{Community, ExtCommunity, Ipv6ExtCommunity, LargeCommunity};
-use crate::net::{Afi, IpPrefix, IpPrefixError};
+use crate::net::Afi;
 use HeaderError::*;
 use OpenError::*;
 use UpdateError::*;
-use log::{error, warn};
+use log::warn;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -17,7 +16,7 @@ use std::io;
 use std::io::ErrorKind::UnexpectedEof;
 use strum::{Display, EnumDiscriminants, FromRepr};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Take};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const AS_TRANS: u16 = 23456;
 const HEADER_LEN: usize = 19;
@@ -34,16 +33,10 @@ pub(super) struct MessageReader {
 impl MessageReader {
   pub(super) async fn read_frame<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> io::Result<Vec<u8>> {
     loop {
-      if self.buf.len() >= HEADER_LEN {
-        let valid_marker = self.buf[..16] == [u8::MAX; 16];
-        let declared_len = usize::from(u16::from_be_bytes(self.buf[16..18].try_into().unwrap()));
-        let valid_type = MessageKind::from_repr(self.buf[18]).is_some();
-        let valid_keepalive_len = self.buf[18] != MessageKind::Keepalive as u8 || declared_len == HEADER_LEN;
-        let frame_len = if valid_marker && declared_len >= HEADER_LEN && valid_type && valid_keepalive_len {
-          declared_len
-        } else {
-          HEADER_LEN
-        };
+      if let Some(header) = self.buf.first_chunk() {
+        // Invalid headers must trigger a notification without waiting for a
+        // body.
+        let frame_len = parse_header(header).map_or(HEADER_LEN, |(_, len)| len);
         if self.buf.len() >= frame_len {
           return Ok(self.buf.drain(..frame_len).collect());
         }
@@ -100,41 +93,41 @@ impl Message<'_> {
   }
 }
 
+fn parse_header(header: &[u8; HEADER_LEN]) -> Result<(MessageKind, usize), HeaderError> {
+  if header[..16] != [u8::MAX; 16] {
+    return Err(ConnNotSynced);
+  }
+  let len = u16::from_be_bytes([header[16], header[17]]);
+  let kind = header[18];
+  let keepalive = kind == MessageKind::Keepalive as u8;
+  if usize::from(len) < HEADER_LEN || (usize::from(len) == HEADER_LEN) != keepalive {
+    return Err(BadLen(len));
+  }
+  Ok((MessageKind::from_repr(kind).ok_or(BadType(kind))?, len.into()))
+}
+
 impl Message<'static> {
-  pub async fn read_raw<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-    use MessageKind as MK;
-
-    let mut header = [0; 19];
-    reader.read_exact(&mut header).await?;
-    if header[0..16] != [u8::MAX; 16] {
-      return Err(Notification::Header(ConnNotSynced).into());
+  pub fn parse(frame: &[u8]) -> Result<Self> {
+    let (header, body) = frame.split_first_chunk().ok_or_else(|| io::Error::from(UnexpectedEof))?;
+    let (kind, len) = parse_header(header).map_err(Notification::Header)?;
+    if frame.len() != len {
+      return Err(Notification::Header(BadLen(len as u16)).into());
     }
-    let len = u16::from_be_bytes(header[16..18].try_into().unwrap());
-    let msg_len = len.checked_sub(19).ok_or(Notification::Header(BadLen(len)))?;
-    let msg_type = header[18];
-
-    if msg_len == 0 {
-      return if msg_type == MessageKind::Keepalive as u8 {
-        Ok(Self::Keepalive)
-      } else {
-        Err(Notification::Header(BadLen(len)).into())
-      };
-    }
-
-    let mut msg_reader = reader.take(msg_len.into());
-    match MessageKind::from_repr(msg_type) {
-      Some(MK::Open) => OpenMessage::read(&mut msg_reader).await.map(Self::Open),
-      Some(MK::Update) => UpdateMessage::read(&mut msg_reader).await.map(Self::Update),
-      Some(MK::Notification) => Notification::read(&mut msg_reader).await.map(Self::Notification),
-      Some(MK::Keepalive) => Err(Notification::Header(BadLen(len)).into()),
-      _ => Err(Notification::Header(BadType(msg_type)).into()),
+    match kind {
+      MessageKind::Open => OpenMessage::read(body).map(Self::Open),
+      MessageKind::Update => UpdateMessage::read(body).map(Self::Update),
+      MessageKind::Notification => Notification::read(body).map(Self::Notification),
+      MessageKind::Keepalive => Ok(Self::Keepalive),
     }
   }
 
-  pub(super) async fn parse<S: AsyncWrite + Unpin>(frame: &[u8], socket: &mut S) -> Result<Self> {
-    match Message::read_raw(&mut &frame[..]).await {
+  pub(super) async fn parse_and_notify<S: AsyncWrite + Unpin>(frame: &[u8], socket: &mut S) -> Result<Self> {
+    match Self::parse(frame) {
       Ok(Message::Notification(n)) => Err(super::Error::Remote(n)),
-      Err(super::Error::Notification(n)) => n.send_and_return(socket).await.map(|_| unreachable!()),
+      Err(super::Error::Notification(n)) => {
+        n.send(socket).await?;
+        Err(n.into())
+      }
       other => other,
     }
   }
@@ -149,33 +142,6 @@ impl MessageSend for Message<'_> {
       Self::Keepalive => buf.push(MessageKind::Keepalive as u8),
     }
   }
-}
-
-fn take<R: AsyncRead + Unpin>(reader: &mut R, limit: u64) -> Take<&mut R> {
-  reader.take(limit)
-}
-
-async fn get_pattr_buf(
-  reader: impl AsyncRead + Unpin,
-  flags: u8,
-  kind: u8,
-  len: u16,
-  read_data: impl IntoIterator<Item = u8>,
-) -> Result<Cow<'static, [u8]>> {
-  let mut pattr_buf = vec![flags, kind];
-  if flags & PF_EXT_LEN == 0 {
-    pattr_buf.push(len as u8);
-  } else {
-    pattr_buf.extend(len.to_be_bytes());
-  }
-  pattr_buf.extend(read_data);
-  reader.take(len.into()).read_to_end(&mut pattr_buf).await?;
-  Ok(pattr_buf.into())
-}
-
-async fn discard(mut reader: impl AsyncRead + Unpin) -> io::Result<()> {
-  tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
-  Ok(())
 }
 
 pub const OPT_PARAM_CAP: u8 = 2;
@@ -222,73 +188,58 @@ impl OpenMessage<'static> {
     }
   }
 
-  async fn read<R: AsyncRead + Unpin>(ptr: &mut R) -> Result<Self> {
-    match Self::read_inner(ptr).await {
-      Err(super::Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-        Err(Notification::Open(Unspecific).into())
-      }
-      other => other,
+  fn read(input: &[u8]) -> Result<Self> {
+    match input.split_first() {
+      Some((4, body)) => Self::read_v4(body).map_err(|_| Notification::Open(Unspecific).into()),
+      Some(_) => Err(Notification::Open(UnsupportedVersion(4)).into()),
+      None => Err(Notification::Open(Unspecific).into()),
     }
   }
 
-  async fn read_inner<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-    if reader.read_u8().await? != 4 {
-      return Err(Notification::Open(UnsupportedVersion(4)).into());
+  fn read_v4(mut input: &[u8]) -> io::Result<Self> {
+    fn parameter<'a>(input: &mut &'a [u8]) -> io::Result<(u8, &'a [u8])> {
+      let [kind, len] = read_array(input)?;
+      Ok((kind, take_bytes(input, len.into())?))
     }
-    let mut msg = OpenMessage::empty();
-    msg.my_as = reader.read_u16().await?.into();
-    msg.hold_time = reader.read_u16().await?;
-    msg.bgp_id = reader.read_u32().await?;
 
-    let params_len = reader.read_u8().await?;
-    let mut reader = reader.take(params_len.into());
-    while let Ok(x) = reader.read_u16().await {
-      let [param_type, param_len] = x.to_be_bytes();
-      match param_type {
-        OPT_PARAM_CAP => {
-          let mut cap_reader = take(&mut reader, param_len.into());
-          while let Ok(x) = cap_reader.read_u16().await {
-            let [cap_type, cap_len] = x.to_be_bytes();
-            if param_len < cap_len {
-              return Err(Notification::Open(Unspecific).into());
-            }
-            match cap_type {
-              CAP_4B_ASN => {
-                if cap_len != 4 {
-                  return Err(Notification::Open(Unspecific).into());
-                }
-                msg.supports_4b_asn = true;
-                msg.my_as = cap_reader.read_u32().await?;
-              }
-              CAP_BGP_MP => {
-                if cap_len != 4 {
-                  return Err(Notification::Open(Unspecific).into());
-                }
-                let afi = cap_reader.read_u16().await?;
-                let safi = cap_reader.read_u16().await?;
-                msg.bgp_mp.insert((afi, safi));
-              }
-              CAP_EXT_NEXT_HOP => {
-                if cap_len % 6 != 0 {
-                  return Err(Notification::Open(Unspecific).into());
-                }
-                let afi = cap_reader.read_u16().await?;
-                let safi = cap_reader.read_u16().await?;
-                let next_hop_afi = cap_reader.read_u16().await?;
-                msg.ext_next_hop.insert((afi, safi, next_hop_afi));
-              }
-              _ => {
-                let mut cap_buf = vec![0; cap_len.into()];
-                cap_reader.read_exact(&mut cap_buf).await?;
-                msg.other_caps.push((cap_type, cap_buf.into()));
-              }
+    let mut msg = Self {
+      my_as: u16::from_be_bytes(read_array(&mut input)?).into(),
+      hold_time: u16::from_be_bytes(read_array(&mut input)?),
+      bgp_id: u32::from_be_bytes(read_array(&mut input)?),
+      ..Self::default()
+    };
+    let [params_len] = read_array(&mut input)?;
+    if input.len() != usize::from(params_len) {
+      return Err(io::ErrorKind::InvalidData.into());
+    }
+    while !input.is_empty() {
+      let (kind, mut param) = parameter(&mut input)?;
+      if kind != OPT_PARAM_CAP {
+        msg.other_opt_params.push((kind, param.to_vec().into()));
+        continue;
+      }
+      while !param.is_empty() {
+        let (kind, mut cap) = parameter(&mut param)?;
+        match kind {
+          CAP_4B_ASN if cap.len() == 4 => {
+            msg.supports_4b_asn = true;
+            msg.my_as = u32::from_be_bytes(read_array(&mut cap)?);
+          }
+          CAP_BGP_MP if cap.len() == 4 => {
+            let afi = u16::from_be_bytes(read_array(&mut cap)?);
+            let safi = u16::from_be_bytes(read_array(&mut cap)?);
+            msg.bgp_mp.insert((afi, safi));
+          }
+          CAP_EXT_NEXT_HOP if !cap.is_empty() => {
+            while !cap.is_empty() {
+              let afi = u16::from_be_bytes(read_array(&mut cap)?);
+              let safi = u16::from_be_bytes(read_array(&mut cap)?);
+              let next_hop_afi = u16::from_be_bytes(read_array(&mut cap)?);
+              msg.ext_next_hop.insert((afi, safi, next_hop_afi));
             }
           }
-        }
-        _ => {
-          let mut param_buf = vec![0; param_len.into()];
-          reader.read_exact(&mut param_buf).await?;
-          msg.other_opt_params.push((param_type, param_buf.into()));
+          CAP_4B_ASN | CAP_BGP_MP | CAP_EXT_NEXT_HOP => return Err(io::ErrorKind::InvalidData.into()),
+          _ => msg.other_caps.push((kind, cap.to_vec().into())),
         }
       }
     }
@@ -407,322 +358,198 @@ impl UpdateMessage<'_> {
   }
 }
 
-impl UpdateMessage<'static> {
-  async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-    match Self::read_inner(reader).await {
-      Err(super::Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-        Err(Notification::Update(MalformedAttrList).into())
+/// The original encoding is needed for error reports and unknown transitive
+/// attributes. Only the value is passed to attribute-specific decoders.
+struct PathAttribute<'a> {
+  flags: u8,
+  kind: u8,
+  raw: &'a [u8],
+  value: &'a [u8],
+}
+
+impl<'a> PathAttribute<'a> {
+  fn read(input: &mut &'a [u8]) -> io::Result<Self> {
+    let start = *input;
+    let [flags, kind] = read_array(input)?;
+    let len = if flags & PF_EXT_LEN == 0 {
+      let [len] = read_array(input)?;
+      usize::from(len)
+    } else {
+      usize::from(u16::from_be_bytes(read_array(input)?))
+    };
+    let value = take_bytes(input, len)?;
+    let raw = &start[..start.len() - input.len()];
+    Ok(Self { flags, kind, raw, value })
+  }
+
+  fn encoded(&self) -> Cow<'static, [u8]> {
+    self.raw.to_vec().into()
+  }
+
+  fn chunks<const N: usize>(&self) -> Result<&[[u8; N]], UpdateError<'static>> {
+    match self.value.as_chunks() {
+      (chunks, []) => Ok(chunks),
+      _ => Err(AttrLen(self.encoded())),
+    }
+  }
+
+  fn valid_flags(&self, kind: Option<PathAttr>) -> bool {
+    use PathAttr::*;
+    let flags = self.flags & (PF_OPTIONAL | PF_TRANSITIVE | PF_PARTIAL);
+    match kind {
+      Some(Origin | AsPath | NextHop | LocalPref | AtomicAggregate) => flags == PF_WELL_KNOWN,
+      Some(Aggregator | Communities | ExtCommunities | Ipv6ExtCommunities | LargeCommunities) => {
+        flags & !PF_PARTIAL == (PF_OPTIONAL | PF_TRANSITIVE)
       }
+      Some(MultiExitDesc | MpReachNlri | MpUnreachNlri) => flags == PF_OPTIONAL,
+      None => flags == PF_OPTIONAL || flags & !PF_PARTIAL == (PF_OPTIONAL | PF_TRANSITIVE),
+    }
+  }
+
+  fn apply(
+    &self,
+    msg: &mut UpdateMessage<'static>,
+    next_hop: &mut Option<NextHop>,
+  ) -> Result<(), UpdateError<'static>> {
+    let kind = PathAttr::from_repr(self.kind);
+    if !self.valid_flags(kind) {
+      return Err(AttrFlags(self.encoded()));
+    }
+    let info = &mut msg.route_info;
+    let value = self.value;
+    let bad_len = || AttrLen(self.encoded());
+    match kind {
+      Some(PathAttr::Origin) => {
+        let &[origin] = value else { return Err(bad_len()) };
+        info.origin = Origin::from_repr(origin).ok_or_else(|| InvalidOrigin(self.encoded()))?;
+      }
+      Some(PathAttr::AsPath) => info.as_path = read_as_path(value).ok_or(MalformedAsPath)?,
+      Some(PathAttr::NextHop) => {
+        let addr = <[u8; 4]>::try_from(value).map_err(|_| InvalidNextHop(self.encoded()))?;
+        *next_hop = Some(NextHop::V4(addr.into()));
+      }
+      Some(PathAttr::LocalPref) => {
+        info.local_pref = Some(u32::from_be_bytes(value.try_into().map_err(|_| bad_len())?));
+      }
+      Some(PathAttr::AtomicAggregate) => {
+        if value.is_empty() {
+          info.atomic_aggregate = true;
+        } else {
+          warn!("ATOMIC_AGGREGATE length is not zero, ignoring");
+        }
+      }
+      Some(PathAttr::Aggregator) => {
+        // Discard a malformed AGGREGATOR (RFC 7606 Section 7.7).
+        if let ([asn, addr], []) = value.as_chunks::<4>() {
+          info.aggregator = Some((u32::from_be_bytes(*asn), u32::from_be_bytes(*addr)));
+        } else {
+          warn!("AGGREGATOR length is {}, expected 8, ignoring", value.len());
+        }
+      }
+      Some(PathAttr::Communities) => {
+        info.comm = self.chunks()?.iter().copied().map(Community::from_bytes).collect();
+      }
+      Some(PathAttr::ExtCommunities) => {
+        info.ext_comm = self.chunks()?.iter().copied().map(ExtCommunity::from_bytes).collect();
+      }
+      Some(PathAttr::Ipv6ExtCommunities) => {
+        info.ipv6_ext_comm = self
+          .chunks()?
+          .iter()
+          .copied()
+          .map(Ipv6ExtCommunity::from_bytes)
+          .collect::<Option<_>>()
+          .ok_or_else(|| OptAttr(self.encoded()))?;
+      }
+      Some(PathAttr::LargeCommunities) => {
+        info.large_comm = self.chunks()?.iter().copied().map(LargeCommunity::from_bytes).collect();
+      }
+      Some(PathAttr::MultiExitDesc) => {
+        info.med = Some(u32::from_be_bytes(value.try_into().map_err(|_| bad_len())?));
+      }
+      Some(PathAttr::MpReachNlri) => {
+        msg.nlri = Some(Nlri::read_mp(value, true).map_err(|_| OptAttr(self.encoded()))?);
+      }
+      Some(PathAttr::MpUnreachNlri) => {
+        msg.withdrawn = Some(Nlri::read_mp(value, false).map_err(|_| OptAttr(self.encoded()))?);
+      }
+      None if self.flags & PF_TRANSITIVE != 0 => {
+        info.other_attrs.insert(self.kind, self.encoded());
+      }
+      None => {}
+    }
+    Ok(())
+  }
+}
+
+fn read_as_path(mut input: &[u8]) -> Option<SmallVec<[AsSegment; 1]>> {
+  let mut path = SmallVec::new();
+  while !input.is_empty() {
+    let [kind, count] = read_array(&mut input).ok()?;
+    if count == 0 {
+      return None;
+    }
+    let bytes = take_bytes(&mut input, usize::from(count) * 4).ok()?;
+    let asns = bytes.as_chunks().0.iter().copied().map(u32::from_be_bytes);
+    path.push(match AsSegmentKind::from_repr(kind)? {
+      AsSegmentKind::Set => AsSegment::Set(asns.collect()),
+      AsSegmentKind::Sequence => AsSegment::Sequence(asns.collect()),
+      AsSegmentKind::ConfedSequence => AsSegment::ConfedSequence(asns.collect()),
+      AsSegmentKind::ConfedSet => AsSegment::ConfedSet(asns.collect()),
+    });
+  }
+  Some(path)
+}
+
+impl UpdateMessage<'static> {
+  fn read(input: &[u8]) -> Result<Self> {
+    match Self::read_inner(input) {
+      Err(super::Error::Io(e)) if e.kind() == UnexpectedEof => Err(Notification::Update(MalformedAttrList).into()),
       other => other,
     }
   }
 
-  async fn read_inner<R: AsyncRead + Unpin>(mut reader: &mut R) -> Result<Self> {
+  fn read_inner(mut input: &[u8]) -> Result<Self> {
     let mut result = Self::default();
-
-    let withdrawn_len = reader.read_u16().await?;
-    let mut withdrawn_reader = take(&mut reader, withdrawn_len.into());
-    let mut withdrawn_prefixes = BTreeSet::new();
-    let mut withdrawn_read_bytes = 0u16;
-    while let Some((prefix, bytes)) = IpPrefix::read_v4(&mut withdrawn_reader).await? {
-      withdrawn_prefixes.insert(prefix);
-      withdrawn_read_bytes += u16::from(bytes);
-    }
-    if withdrawn_read_bytes != withdrawn_len {
-      return Err(Notification::Update(MalformedAttrList).into());
-    }
-    if !withdrawn_prefixes.is_empty() {
-      result.old_withdrawn = Some(Nlri::new_route(Afi::Ipv4, withdrawn_prefixes, None)?);
+    let withdrawn_len = u16::from_be_bytes(read_array(&mut input)?);
+    let withdrawn = take_bytes(&mut input, withdrawn_len.into())?;
+    // RFC 7606 Section 3(b) requires a notification if the list exceeds
+    // the UPDATE. Only errors within a bounded list can be recovered.
+    let attrs_len = u16::from_be_bytes(read_array(&mut input)?);
+    let mut attrs = take_bytes(&mut input, attrs_len.into())?;
+    if !withdrawn.is_empty() {
+      let prefixes = Nlri::read_prefixes(withdrawn, Afi::Ipv4)?;
+      result.old_withdrawn = Some(Nlri::new_route(Afi::Ipv4, prefixes, None)?);
     }
 
     let mut visited = BTreeSet::new();
-    let mut old_next_hop = None::<NextHop>;
-    let pattrs_len = reader.read_u16().await?;
-    let mut pattrs_reader = take(&mut reader, pattrs_len.into());
-
+    let mut old_next_hop = None;
     let mut withdraw = None;
-
-    let read = async {
-      while pattrs_reader.limit() != 0 {
-        let flags = pattrs_reader.read_u8().await?;
-        let kind = pattrs_reader.read_u8().await?;
-        let len: u16 = if flags & PF_EXT_LEN == 0 {
-          pattrs_reader.read_u8().await?.into()
-        } else {
-          pattrs_reader.read_u16().await?
-        };
-        // Discarding a value stops at EOF, so check its declared length first.
-        if u64::from(len) > pattrs_reader.limit() {
-          return Err(io::Error::from(UnexpectedEof).into());
-        }
-
-        if visited.contains(&kind) {
-          if kind == PathAttr::MpReachNlri as u8 || kind == PathAttr::MpUnreachNlri as u8 {
-            let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-            return Err(Notification::Update(AttrFlags(pattr_buf)).into());
-          } else {
-            warn!("duplicate path attribute {kind}, ignoring");
-            discard(take(&mut pattrs_reader, len.into())).await?;
-            continue;
-          }
-        }
-
-        match PathAttr::from_repr(kind) {
-          // Well-known attributes
-          Some(
-            PathAttr::Origin | PathAttr::AsPath | PathAttr::NextHop | PathAttr::LocalPref | PathAttr::AtomicAggregate,
-          ) if flags & (PF_OPTIONAL | PF_PARTIAL) != 0 || flags & PF_TRANSITIVE == 0 => {
-            let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-            withdraw.get_or_insert(AttrFlags(pattr_buf));
-          }
-
-          Some(PathAttr::Origin) => {
-            if len == 1 {
-              let origin = pattrs_reader.read_u8().await?;
-              match Origin::from_repr(origin) {
-                Some(x) => result.route_info.origin = x,
-                None => {
-                  let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, [origin]).await?;
-                  withdraw.get_or_insert(InvalidOrigin(pattr_buf));
-                }
-              }
-            } else {
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(AttrLen(pattr_buf));
-            }
-          }
-
-          Some(PathAttr::AsPath) => {
-            let mut path = take(&mut pattrs_reader, len.into());
-            while path.limit() != 0 {
-              if path.limit() < 2 {
-                discard(path).await?;
-                withdraw.get_or_insert(MalformedAsPath);
-                break;
-              }
-              let seg_type = path.read_u8().await?;
-              let Some(seg_type) = AsSegmentKind::from_repr(seg_type) else {
-                error!("unknown AS_PATH segment type: {seg_type}");
-                discard(path).await?;
-                withdraw.get_or_insert(MalformedAsPath);
-                break;
-              };
-              // The segment length counts four-octet ASNs within this
-              // attribute.
-              let count = path.read_u8().await?;
-              if count == 0 || u64::from(count) * 4 > path.limit() {
-                discard(path).await?;
-                withdraw.get_or_insert(MalformedAsPath);
-                break;
-              }
-              let mut seq = SmallVec::with_capacity(count.into());
-              for _ in 0..count {
-                seq.push(path.read_u32().await?);
-              }
-              let seg = match seg_type {
-                AsSegmentKind::Set => AsSegment::Set(seq.into_iter().collect()),
-                AsSegmentKind::Sequence => AsSegment::Sequence(seq),
-                AsSegmentKind::ConfedSequence => AsSegment::ConfedSequence(seq),
-                AsSegmentKind::ConfedSet => AsSegment::ConfedSet(seq.into_iter().collect()),
-              };
-              result.route_info.as_path.push(seg);
-            }
-          }
-
-          Some(PathAttr::NextHop) => {
-            if len == 4 {
-              old_next_hop = Some(NextHop::V4(pattrs_reader.read_u32().await?.into()));
-            } else {
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(InvalidNextHop(pattr_buf));
-            }
-          }
-
-          Some(PathAttr::LocalPref) => {
-            if len == 4 {
-              result.route_info.local_pref = Some(pattrs_reader.read_u32().await?);
-            } else {
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(AttrLen(pattr_buf));
-            }
-          }
-
-          Some(PathAttr::AtomicAggregate) => {
-            if len == 0 {
-              result.route_info.atomic_aggregate = true;
-            } else {
-              warn!("ATOMIC_AGGREGATE length is not zero, ignoring");
-              discard(take(&mut pattrs_reader, len.into())).await?;
-            }
-          }
-
-          // Known, optional, transitive attributes
-          Some(
-            PathAttr::Aggregator
-            | PathAttr::Communities
-            | PathAttr::ExtCommunities
-            | PathAttr::Ipv6ExtCommunities
-            | PathAttr::LargeCommunities,
-          ) if flags & (PF_OPTIONAL | PF_TRANSITIVE) != (PF_OPTIONAL | PF_TRANSITIVE) => {
-            let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-            withdraw.get_or_insert(AttrFlags(pattr_buf));
-          }
-
-          Some(PathAttr::Aggregator) => {
-            // Flow requires four-octet ASNs. Discard an incorrectly sized
-            // AGGREGATOR without losing the next attribute (RFC 7606 Section
-            // 7.7).
-            if len == 8 {
-              result.route_info.aggregator = Some((pattrs_reader.read_u32().await?, pattrs_reader.read_u32().await?));
-            } else {
-              warn!("AGGREGATOR length is {len}, expected 8, ignoring");
-              discard(take(&mut pattrs_reader, len.into())).await?;
-            }
-          }
-
-          Some(PathAttr::Communities) => {
-            if len.is_multiple_of(4) {
-              let mut opt_buf = vec![0; len.into()];
-              pattrs_reader.read_exact(&mut opt_buf).await?;
-              result.route_info.comm = (opt_buf.as_chunks::<4>().0.iter())
-                .map(|x| Community::from_bytes(x[..].try_into().unwrap()))
-                .collect();
-            } else {
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(AttrLen(pattr_buf));
-            }
-          }
-
-          Some(PathAttr::ExtCommunities) => {
-            if len.is_multiple_of(8) {
-              let mut opt_buf = vec![0; len.into()];
-              pattrs_reader.read_exact(&mut opt_buf).await?;
-              result.route_info.ext_comm = (opt_buf.as_chunks::<8>().0.iter())
-                .map(|x| ExtCommunity::from_bytes(x[..].try_into().unwrap()))
-                .collect();
-            } else {
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(AttrLen(pattr_buf));
-            }
-          }
-
-          Some(PathAttr::Ipv6ExtCommunities) => {
-            if len.is_multiple_of(20) {
-              let mut opt_buf = vec![0; len.into()];
-              pattrs_reader.read_exact(&mut opt_buf).await?;
-              if let Some(comm) = (opt_buf.as_chunks::<20>().0.iter())
-                .map(|x| Ipv6ExtCommunity::from_bytes(x[..].try_into().unwrap()))
-                .collect()
-              {
-                result.route_info.ipv6_ext_comm = comm;
-              } else {
-                let pattr_buf = get_pattr_buf(&[][..], flags, kind, len, opt_buf).await?;
-                withdraw.get_or_insert(OptAttr(pattr_buf));
-              }
-            } else {
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(AttrLen(pattr_buf));
-            }
-          }
-
-          Some(PathAttr::LargeCommunities) => {
-            if len.is_multiple_of(12) {
-              let mut opt_buf = vec![0; len.into()];
-              pattrs_reader.read_exact(&mut opt_buf).await?;
-              result.route_info.large_comm = (opt_buf.as_chunks::<12>().0.iter())
-                .map(|x| LargeCommunity::from_bytes(x[..].try_into().unwrap()))
-                .collect();
-            } else {
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(AttrLen(pattr_buf));
-            }
-          }
-
-          // Known, optional, non-transitive attributes
-          Some(PathAttr::MultiExitDesc | PathAttr::MpReachNlri | PathAttr::MpUnreachNlri)
-            if flags & PF_OPTIONAL == 0 || flags & (PF_TRANSITIVE | PF_PARTIAL) != 0 =>
-          {
-            let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-            withdraw.get_or_insert(AttrFlags(pattr_buf));
-          }
-
-          Some(PathAttr::MultiExitDesc) => {
-            if len == 4 {
-              result.route_info.med = Some(pattrs_reader.read_u32().await?);
-            } else {
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(AttrLen(pattr_buf));
-            }
-          }
-
-          Some(PathAttr::MpReachNlri) => {
-            let mut opt_buf = vec![0; len.into()];
-            pattrs_reader.read_exact(&mut opt_buf).await?;
-            match Nlri::read_mp_reach(&mut &opt_buf[..]).await {
-              Ok(nlri) => result.nlri = Some(nlri),
-              Err(_) => {
-                let pattr_buf = get_pattr_buf(&[][..], flags, kind, len, opt_buf).await?;
-                return Err(Notification::Update(OptAttr(pattr_buf)).into());
-              }
-            }
-          }
-
-          Some(PathAttr::MpUnreachNlri) => {
-            let mut opt_buf = vec![0; len.into()];
-            pattrs_reader.read_exact(&mut opt_buf).await?;
-            match Nlri::read_mp_unreach(&mut &opt_buf[..]).await {
-              Ok(nlri) => result.withdrawn = Some(nlri),
-              Err(_) => {
-                let pattr_buf = get_pattr_buf(&[][..], flags, kind, len, opt_buf).await?;
-                return Err(Notification::Update(OptAttr(pattr_buf)).into());
-              }
-            }
-          }
-
-          // Others
-          None => {
-            if flags & PF_OPTIONAL == 0 {
-              // reject unknown well-known attribute
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(AttrFlags(pattr_buf));
-            } else if flags & PF_TRANSITIVE == 0 && flags & PF_PARTIAL != 0 {
-              // reject non-transitive but partial set
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              withdraw.get_or_insert(AttrFlags(pattr_buf));
-            } else if flags & PF_TRANSITIVE != 0 {
-              // store transitive unknown attributes
-              let pattr_buf = get_pattr_buf(&mut pattrs_reader, flags, kind, len, []).await?;
-              result.route_info.other_attrs.insert(kind, pattr_buf);
-            } else {
-              // Skip the entire optional non-transitive value before reading
-              // the next header.
-              discard(take(&mut pattrs_reader, len.into())).await?;
-            }
-          }
-        }
-
-        visited.insert(kind);
-      }
-      Ok(())
-    };
-    match read.await {
-      Err(super::Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-        discard(pattrs_reader).await?;
+    while !attrs.is_empty() {
+      let Ok(attr) = PathAttribute::read(&mut attrs) else {
         withdraw.get_or_insert(MalformedAttrList);
+        break;
+      };
+      let mp = matches!(
+        PathAttr::from_repr(attr.kind),
+        Some(PathAttr::MpReachNlri | PathAttr::MpUnreachNlri)
+      );
+      if !visited.insert(attr.kind) {
+        if mp {
+          return Err(Notification::Update(AttrFlags(attr.encoded())).into());
+        }
+        warn!("duplicate path attribute {}, ignoring", attr.kind);
+        continue;
       }
-      other => other?,
-    }
-
-    let mut old_prefixes = BTreeSet::new();
-    let exec = async {
-      while let Some((prefix, _)) = IpPrefix::read_v4(reader).await? {
-        old_prefixes.insert(prefix);
+      if let Err(error) = attr.apply(&mut result, &mut old_next_hop) {
+        // A malformed MP payload makes the affected NLRI unknowable.
+        if mp && matches!(error, OptAttr(_)) {
+          return Err(Notification::Update(error).into());
+        }
+        withdraw.get_or_insert(error);
       }
-      Ok::<_, IpPrefixError>(())
-    };
-    if exec.await.is_err() {
-      return Err(Notification::Update(InvalidNetwork).into());
     }
+    let old_prefixes = Nlri::read_prefixes(input, Afi::Ipv4).map_err(|_| Notification::Update(InvalidNetwork))?;
 
     if let Some(next_hop) = old_next_hop {
       result.old_nlri = Some(Nlri::new_route(Afi::Ipv4, old_prefixes, Some(next_hop))?);
@@ -926,53 +753,47 @@ impl Notification<'_> {
 }
 
 impl Notification<'static> {
-  async fn read<R: AsyncRead + Unpin>(ptr: &mut R) -> Result<Self> {
+  fn read(mut data: &[u8]) -> Result<Self> {
     use HeaderErrorKind as HEK;
     use Notification::*;
     use NotificationKind as NK;
     use OpenErrorKind as OEK;
     use UpdateErrorKind as UEK;
 
-    async fn to_vec<R: AsyncRead + Unpin>(ptr: &mut R) -> io::Result<Vec<u8>> {
-      let mut buf = Vec::new();
-      ptr.read_to_end(&mut buf).await?;
-      Ok(buf)
-    }
-
-    let [code, subcode] = ptr.read_u16().await?.to_be_bytes();
+    let [code, subcode] = read_array(&mut data)?;
     let notification = match NK::from_repr(code) {
       Some(NK::Header) => match HEK::from_repr(subcode) {
         Some(HEK::ConnNotSynced) => Header(ConnNotSynced),
-        Some(HEK::BadLen) => Header(BadLen(ptr.read_u16().await?)),
-        Some(HEK::BadType) => Header(BadType(ptr.read_u8().await?)),
-        _ => Unknown(code, subcode, to_vec(ptr).await?.into()),
+        Some(HEK::BadLen) => Header(BadLen(u16::from_be_bytes(read_array(&mut data)?))),
+        Some(HEK::BadType) => Header(BadType(u8::from_be_bytes(read_array(&mut data)?))),
+        _ => Unknown(code, subcode, data.to_vec().into()),
       },
       Some(NK::Open) => match OEK::from_repr(subcode) {
         Some(OEK::Unspecific) => Open(Unspecific),
-        Some(OEK::UnsupportedVersion) => Open(UnsupportedVersion(ptr.read_u16().await?)),
+        Some(OEK::UnsupportedVersion) => Open(UnsupportedVersion(u16::from_be_bytes(read_array(&mut data)?))),
         Some(OEK::BadPeerAs) => Open(BadPeerAs),
         Some(OEK::BadBgpId) => Open(BadBgpId),
         Some(OEK::UnsupportedOptParam) => Open(UnsupportedOptParam),
         Some(OEK::UnacceptableHoldTime) => Open(UnacceptableHoldTime),
-        _ => Unknown(code, subcode, to_vec(ptr).await?.into()),
+        _ => Unknown(code, subcode, data.to_vec().into()),
       },
       Some(NK::Update) => match UEK::from_repr(subcode) {
         Some(UEK::MalformedAttrList) => Update(MalformedAttrList),
-        Some(UEK::MissingWellKnownAttr) => Update(MissingWellKnownAttr(ptr.read_u8().await?)),
+        Some(UEK::MissingWellKnownAttr) => Update(MissingWellKnownAttr(u8::from_be_bytes(read_array(&mut data)?))),
         Some(UEK::InvalidNetwork) => Update(InvalidNetwork),
         Some(UEK::MalformedAsPath) => Update(MalformedAsPath),
-        Some(UEK::UnrecognizedWellKnownAttr) => Update(UnrecognizedWellKnownAttr(to_vec(ptr).await?.into())),
-        Some(UEK::AttrFlags) => Update(AttrFlags(to_vec(ptr).await?.into())),
-        Some(UEK::AttrLen) => Update(AttrLen(to_vec(ptr).await?.into())),
-        Some(UEK::InvalidOrigin) => Update(InvalidOrigin(to_vec(ptr).await?.into())),
-        Some(UEK::InvalidNextHop) => Update(InvalidNextHop(to_vec(ptr).await?.into())),
-        Some(UEK::OptAttr) => Update(OptAttr(to_vec(ptr).await?.into())),
-        _ => Unknown(code, subcode, to_vec(ptr).await?.into()),
+        Some(UEK::UnrecognizedWellKnownAttr) => Update(UnrecognizedWellKnownAttr(data.to_vec().into())),
+        Some(UEK::AttrFlags) => Update(AttrFlags(data.to_vec().into())),
+        Some(UEK::AttrLen) => Update(AttrLen(data.to_vec().into())),
+        Some(UEK::InvalidOrigin) => Update(InvalidOrigin(data.to_vec().into())),
+        Some(UEK::InvalidNextHop) => Update(InvalidNextHop(data.to_vec().into())),
+        Some(UEK::OptAttr) => Update(OptAttr(data.to_vec().into())),
+        _ => Unknown(code, subcode, data.to_vec().into()),
       },
       Some(NK::HoldTimerExpired) => HoldTimerExpired,
       Some(NK::Fsm) => Fsm,
       Some(NK::Cease) => Cease,
-      _ => Unknown(code, subcode, to_vec(ptr).await?.into()),
+      _ => Unknown(code, subcode, data.to_vec().into()),
     };
     Ok(notification)
   }
@@ -1097,9 +918,32 @@ mod tests {
   use test_case::test_case;
   use tokio::io::{AsyncWriteExt, duplex};
 
-  #[tokio::test]
-  async fn flowspec_withdrawal_boundaries() -> anyhow::Result<()> {
-    async fn withdraw(specs: &[u8]) -> Result<UpdateMessage<'static>> {
+  #[test]
+  fn open_capability_boundaries() -> anyhow::Result<()> {
+    let mut open = OpenMessage::with_caps(65000, 90, 1);
+    open.ext_next_hop.insert((1, 2, 2));
+    open.other_caps.push((200, vec![1, 2].into()));
+    let mut frame = Vec::new();
+    open.write_msg(&mut frame);
+    let Message::Open(parsed) = Message::parse(&frame)? else {
+      panic!("expected OPEN")
+    };
+    assert_eq!(parsed.ext_next_hop, open.ext_next_hop);
+    assert_eq!(parsed.other_caps, open.other_caps);
+
+    // The last parameter has one byte left, too little for a capability header.
+    let mut body = vec![4, 0xfd, 0xe8, 0, 90, 0, 0, 0, 1];
+    body.extend([3, OPT_PARAM_CAP, 1, CAP_4B_ASN]);
+    assert!(matches!(
+      OpenMessage::read(&body),
+      Err(Error::Notification(Notification::Open(Unspecific)))
+    ));
+    Ok(())
+  }
+
+  #[test]
+  fn flowspec_withdrawal_boundaries() -> anyhow::Result<()> {
+    fn withdraw(specs: &[u8]) -> Result<UpdateMessage<'static>> {
       let mut buf = vec![0, 0];
       extend_with_u16_len(&mut buf, |buf| {
         buf.extend([PF_OPTIONAL, PathAttr::MpUnreachNlri as u8]);
@@ -1108,19 +952,19 @@ mod tests {
           buf.extend_from_slice(specs);
         });
       });
-      UpdateMessage::read(&mut &buf[..]).await
+      UpdateMessage::read(&buf)
     }
 
     // An empty list signals End-of-RIB. A zero-length entry is malformed.
-    assert_eq!(withdraw(&[]).await?.is_end_of_rib(), Some((Afi::Ipv6, NlriKind::Flow)));
-    assert!(withdraw(&[0]).await.is_err());
-    let msg = withdraw(&[3, 3, 0x81, 6]).await?;
+    assert_eq!(withdraw(&[])?.is_end_of_rib(), Some((Afi::Ipv6, NlriKind::Flow)));
+    assert!(withdraw(&[0]).is_err());
+    let msg = withdraw(&[3, 3, 0x81, 6])?;
     assert_eq!(msg.withdrawn.unwrap().into_flow().unwrap().len(), 1);
-    assert!(withdraw(&[4, 3, 0x81, 6]).await.is_err());
+    assert!(withdraw(&[4, 3, 0x81, 6]).is_err());
     Ok(())
   }
 
-  async fn read_flow_update(attrs: &[u8]) -> Result<UpdateMessage<'static>> {
+  fn read_flow_update(attrs: &[u8]) -> Result<UpdateMessage<'static>> {
     let mut buf = vec![0, 0]; // No withdrawn routes
     extend_with_u16_len(&mut buf, |buf| {
       // MP_REACH_NLRI for a flowspec matching destination 192.0.2.0/24.
@@ -1131,50 +975,61 @@ mod tests {
       buf.extend_from_slice(attrs);
       buf.extend([PF_WELL_KNOWN, PathAttr::LocalPref as u8, 4, 0, 0, 0, 100]);
     });
-    UpdateMessage::read(&mut &buf[..]).await
+    UpdateMessage::read(&buf)
   }
 
-  #[tokio::test]
-  async fn skip_route_reflector_attributes() -> anyhow::Result<()> {
+  #[test]
+  fn skip_route_reflector_attributes() -> anyhow::Result<()> {
     let msg = read_flow_update(&[
       0x80, 9, 4, 10, 0, 0, 1, // ORIGINATOR_ID
       0x80, 10, 4, 10, 0, 0, 2, // CLUSTER_LIST
-    ])
-    .await?;
+    ])?;
     assert!(msg.route_info.other_attrs.is_empty());
     assert_eq!(msg.route_info.local_pref, Some(100));
     assert_eq!(msg.nlri.unwrap().into_flow().unwrap().len(), 1);
     Ok(())
   }
 
-  #[tokio::test]
-  async fn skip_extended_length_attribute_and_keep_transitive_attribute() -> anyhow::Result<()> {
+  #[test]
+  fn skip_extended_length_attribute_and_keep_transitive_attribute() -> anyhow::Result<()> {
     let mut attrs = vec![PF_OPTIONAL | PF_EXT_LEN, 240];
     extend_with_u16_len(&mut attrs, |buf| buf.extend([0; 256]));
     let transitive = [PF_OPTIONAL | PF_TRANSITIVE, 241, 2, 1, 2];
     attrs.extend(transitive);
-    let msg = read_flow_update(&attrs).await?;
+    let msg = read_flow_update(&attrs)?;
     assert_eq!(msg.route_info.other_attrs.len(), 1);
     assert_eq!(msg.route_info.other_attrs[&241].as_ref(), transitive);
     assert_eq!(msg.route_info.local_pref, Some(100));
     Ok(())
   }
 
-  #[tokio::test]
-  async fn reject_truncated_unknown_optional_attribute() {
-    let error = read_flow_update(&[PF_OPTIONAL, 240, 20, 1, 2]).await.unwrap_err();
+  #[test]
+  fn oversized_attribute_list_resets_session() {
+    // The second MP_UNREACH_NLRI is one byte short. The first must not
+    // allow recovery when the declared list extends past the UPDATE.
+    let mut buf = vec![0, 0, 0, 12];
+    buf.extend([PF_OPTIONAL, PathAttr::MpUnreachNlri as u8, 3, 0, 2, 133]);
+    buf.extend([PF_OPTIONAL, PathAttr::MpUnreachNlri as u8, 3, 0, 2]);
+    let error = UpdateMessage::read(&buf).unwrap_err();
+    assert!(
+      matches!(error, Error::Notification(Notification::Update(MalformedAttrList))),
+      "{error:?}"
+    );
+  }
+
+  #[test]
+  fn reject_truncated_unknown_optional_attribute() {
+    let error = read_flow_update(&[PF_OPTIONAL, 240, 20, 1, 2]).unwrap_err();
     assert!(matches!(error, Error::Withdraw(MalformedAttrList, nlris) if nlris.len() == 1));
   }
 
   #[test_case(0xc0; "optional transitive")]
   #[test_case(0xe0; "partial")]
-  #[tokio::test]
-  async fn med_and_aggregator_preserve_flowspec(flags: u8) -> anyhow::Result<()> {
+  fn med_and_aggregator_preserve_flowspec(flags: u8) -> anyhow::Result<()> {
     let msg = read_flow_update(&[
       0x90, 4, 0, 4, 0, 0, 0, 123, // MED with extended length
       flags, 7, 8, 0, 1, 0, 1, 192, 0, 2, 1, // AS65537, 192.0.2.1
-    ])
-    .await?;
+    ])?;
     assert_eq!(msg.route_info.med, Some(123));
     assert_eq!(msg.route_info.aggregator, Some((65537, 0xc0000201)));
     assert_eq!(msg.route_info.local_pref, Some(100));
@@ -1184,9 +1039,8 @@ mod tests {
 
   #[test_case(&[0x40, 6, 1, 0]; "ATOMIC_AGGREGATE")]
   #[test_case(&[0xc0, 7, 6, 0xfd, 0xe8, 192, 0, 2, 1]; "AGGREGATOR")]
-  #[tokio::test]
-  async fn discard_wrong_length_aggregation_attribute(attrs: &[u8]) -> anyhow::Result<()> {
-    let msg = read_flow_update(attrs).await?;
+  fn discard_wrong_length_aggregation_attribute(attrs: &[u8]) -> anyhow::Result<()> {
+    let msg = read_flow_update(attrs)?;
     assert!(!msg.route_info.atomic_aggregate);
     assert_eq!(msg.route_info.aggregator, None);
     assert_eq!(msg.route_info.local_pref, Some(100));
@@ -1198,19 +1052,36 @@ mod tests {
   #[test_case(&[0x80, 7, 8, 0, 1, 0, 1, 192, 0, 2, 1]; "non-transitive AGGREGATOR")]
   #[test_case(&[0x40, 7, 8, 0, 1, 0, 1, 192, 0, 2, 1]; "non-optional AGGREGATOR")]
   #[test_case(&[0x80, 8, 4, 0xfd, 0xe8, 0, 1]; "non-transitive COMMUNITIES")]
-  #[tokio::test]
-  async fn invalid_attribute_flags_withdraw_flowspec(attrs: &[u8]) {
-    let error = read_flow_update(attrs).await.unwrap_err();
+  fn invalid_attribute_flags_withdraw_flowspec(attrs: &[u8]) {
+    let error = read_flow_update(attrs).unwrap_err();
     assert!(matches!(error, Error::Withdraw(AttrFlags(_), nlris) if nlris.len() == 1));
   }
 
-  #[tokio::test]
-  async fn wrong_length_med_withdraws_flowspec() {
-    let error = read_flow_update(&[0x80, 4, 2, 0, 1]).await.unwrap_err();
+  #[test]
+  fn invalid_origin_preserves_following_flowspec() {
+    let origin = [PF_WELL_KNOWN, PathAttr::Origin as u8, 1, 3];
+    let mut buf = vec![0, 0];
+    extend_with_u16_len(&mut buf, |buf| {
+      buf.extend(origin);
+      buf.extend([PF_OPTIONAL, PathAttr::MpReachNlri as u8, 11]);
+      buf.extend([0, 1, 133, 0, 0, 5, 1, 24, 192, 0, 2]);
+      buf.extend([PF_WELL_KNOWN, PathAttr::AsPath as u8, 0]);
+    });
+    let error = UpdateMessage::read(&buf).unwrap_err();
+    let Error::Withdraw(InvalidOrigin(raw), nlris) = error else {
+      panic!("expected treat-as-withdraw, got {error:?}");
+    };
+    assert_eq!(raw.as_ref(), origin);
+    assert!(matches!(&nlris[..], [Nlri { content: NlriContent::Flow { specs }, .. }] if specs.len() == 1));
+  }
+
+  #[test]
+  fn wrong_length_med_withdraws_flowspec() {
+    let error = read_flow_update(&[0x80, 4, 2, 0, 1]).unwrap_err();
     assert!(matches!(error, Error::Withdraw(AttrLen(_), nlris) if nlris.len() == 1));
   }
 
-  async fn read_update_with_as_path(path: &[u8]) -> Result<UpdateMessage<'static>> {
+  fn read_update_with_as_path(path: &[u8]) -> Result<UpdateMessage<'static>> {
     let mut buf = vec![0, 0]; // No withdrawn routes
     extend_with_u16_len(&mut buf, |buf| {
       buf.extend([PF_WELL_KNOWN, PathAttr::Origin as u8, 1, Origin::Igp as u8]);
@@ -1219,17 +1090,16 @@ mod tests {
       buf.extend([PF_WELL_KNOWN, PathAttr::NextHop as u8, 4, 192, 0, 2, 1]);
     });
     buf.extend([24, 192, 0, 2]);
-    UpdateMessage::read(&mut &buf[..]).await
+    UpdateMessage::read(&buf)
   }
 
-  #[tokio::test]
-  async fn as_path_segments() -> anyhow::Result<()> {
-    assert!(read_update_with_as_path(&[]).await?.route_info.as_path.is_empty());
+  #[test]
+  fn as_path_segments() -> anyhow::Result<()> {
+    assert!(read_update_with_as_path(&[])?.route_info.as_path.is_empty());
     let msg = read_update_with_as_path(&[
       3, 1, 0, 0, 0xfd, 0xe8, // AS_CONFED_SEQUENCE
       2, 2, 0, 0, 0xfd, 0xe9, 0, 1, 0, 0, // AS_SEQUENCE
-    ])
-    .await?;
+    ])?;
     assert_eq!(msg.route_info.as_path.as_slice(), [
       AsSegment::ConfedSequence(smallvec![65000]),
       AsSegment::Sequence(smallvec![65001, 65536])
@@ -1238,19 +1108,19 @@ mod tests {
     Ok(())
   }
 
-  #[tokio::test]
-  async fn as_path_max_segment_length() -> anyhow::Result<()> {
+  #[test]
+  fn as_path_max_segment_length() -> anyhow::Result<()> {
     let segment = AsSegment::Sequence((1..=255).collect());
     let mut path = Vec::new();
     segment.write(&mut path);
-    let msg = read_update_with_as_path(&path).await?;
+    let msg = read_update_with_as_path(&path)?;
     assert_eq!(msg.route_info.as_path.as_slice(), [segment]);
     assert_eq!(usize::from(msg.route_info.as_path[0].bytes_len()), path.len());
     Ok(())
   }
 
-  #[tokio::test]
-  async fn malformed_as_path_withdraws_announced_prefix() {
+  #[test]
+  fn malformed_as_path_withdraws_announced_prefix() {
     for path in [
       &[2][..],                     // Missing count
       &[2, 0],                      // Empty segment
@@ -1258,12 +1128,30 @@ mod tests {
       &[5, 1, 0, 0, 0xfd, 0xe8],    // Unknown segment type
       &[2, 1, 0, 0, 0xfd, 0xe8, 2], // Incomplete second segment
     ] {
-      let error = read_update_with_as_path(path).await.unwrap_err();
+      let error = read_update_with_as_path(path).unwrap_err();
       assert!(
         matches!(error, Error::Withdraw(MalformedAsPath, ref nlris) if nlris.len() == 1),
         "{path:?}: {error:?}"
       );
     }
+  }
+
+  #[tokio::test]
+  async fn invalid_header_triggers_notification_without_body() -> anyhow::Result<()> {
+    let mut header = vec![0xff; 16];
+    header.extend([0, 20, MessageKind::Keepalive as u8]);
+    let mut reader = MessageReader::default();
+    let frame = reader.read_frame(&mut header.as_slice()).await?;
+    let mut reply = Vec::new();
+    assert!(matches!(
+      Message::parse_and_notify(&frame, &mut reply).await,
+      Err(Error::Notification(Notification::Header(BadLen(20))))
+    ));
+    assert!(matches!(
+      Message::parse(&reply)?,
+      Message::Notification(Notification::Header(BadLen(20)))
+    ));
+    Ok(())
   }
 
   #[tokio::test]

@@ -2,8 +2,8 @@
 
 use super::flow::Flowspec;
 use super::msg::{PF_EXT_LEN, PF_OPTIONAL, PathAttr};
-use super::{Result, extend_with_u16_len};
-use crate::net::{Afi, IpPrefix};
+use super::{Result, extend_with_u16_len, read_array};
+use crate::net::{Afi, IpPrefix, IpPrefixError};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::BTreeSet;
@@ -11,7 +11,6 @@ use std::fmt::{self, Display, Formatter};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use strum::{EnumDiscriminants, FromRepr};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Network Layer Reachability Information (NLRI).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,34 +106,33 @@ impl Nlri {
     }
   }
 
-  pub async fn read_mp_reach<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-    Self::read_mp(reader, true).await
+  pub(super) fn read_prefixes(mut reader: &[u8], afi: Afi) -> Result<BTreeSet<IpPrefix>, IpPrefixError> {
+    let mut prefixes = BTreeSet::new();
+    while !reader.is_empty() {
+      prefixes.insert(IpPrefix::read(&mut reader, afi)?);
+    }
+    Ok(prefixes)
   }
-  pub async fn read_mp_unreach<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-    Self::read_mp(reader, false).await
-  }
-  pub async fn read_mp<R: AsyncRead + Unpin>(reader: &mut R, reach: bool) -> Result<Self> {
-    let afi = reader.read_u16().await?;
-    let safi = reader.read_u8().await?;
+
+  pub fn read_mp(mut reader: &[u8], reach: bool) -> Result<Self> {
+    let afi = u16::from_be_bytes(read_array(&mut reader)?);
+    let [safi] = read_array(&mut reader)?;
     let next_hop;
     if reach {
-      next_hop = NextHop::read_mp(reader).await?;
-      let _reserved = reader.read_u8().await?;
+      next_hop = NextHop::read_mp(&mut reader)?;
+      let [_reserved] = read_array(&mut reader)?;
     } else {
       next_hop = (safi != NlriKind::Flow as u8).then_some(NextHop::V6(Ipv6Addr::UNSPECIFIED, None));
     };
     match (Afi::from_repr(afi), NlriKind::from_repr(safi), next_hop) {
       (Some(afi @ Afi::Ipv4), Some(NlriKind::Unicast), Some(next_hop))
       | (Some(afi @ Afi::Ipv6), Some(NlriKind::Unicast), Some(next_hop @ NextHop::V6(..))) => {
-        let mut prefixes = BTreeSet::new();
-        while let Some((prefix, _)) = IpPrefix::read(reader, afi).await? {
-          prefixes.insert(prefix);
-        }
+        let prefixes = Self::read_prefixes(reader, afi)?;
         Ok(Self::new_route(afi, prefixes, Some(next_hop))?)
       }
       (Some(afi), Some(NlriKind::Flow), None) => {
         let mut specs = SmallVec::new_const();
-        while let Some(spec) = Flowspec::read(reader, afi).await? {
+        while let Some(spec) = Flowspec::read(&mut reader, afi)? {
           specs.push(spec);
         }
         Ok(Self::new_flow(afi, specs)?)
@@ -175,15 +173,15 @@ impl NextHop {
     }
   }
 
-  async fn read_mp<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Self>> {
-    let len = reader.read_u8().await?;
+  fn read_mp(reader: &mut &[u8]) -> Result<Option<Self>> {
+    let [len] = read_array(reader)?;
     match len {
       0 => Ok(None),
-      4 => Ok(Some(Self::V4(reader.read_u32().await?.into()))),
-      16 => Ok(Some(Self::V6(reader.read_u128().await?.into(), None))),
+      4 => Ok(Some(Self::V4(u32::from_be_bytes(read_array(reader)?).into()))),
+      16 => Ok(Some(Self::V6(u128::from_be_bytes(read_array(reader)?).into(), None))),
       32 => Ok(Some(Self::V6(
-        reader.read_u128().await?.into(),
-        Some(reader.read_u128().await?.into()),
+        u128::from_be_bytes(read_array(reader)?).into(),
+        Some(u128::from_be_bytes(read_array(reader)?).into()),
       ))),
       _ => Err(NlriError::InvalidNextHopLen(len).into()),
     }

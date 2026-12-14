@@ -1,4 +1,4 @@
-use super::Result;
+use super::{Result, read_array, take_bytes};
 use crate::net::{Afi, IpPrefix, IpPrefixError, IpWithPrefix, IpWithPrefixErrorKind};
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
@@ -8,12 +8,10 @@ use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Display, Formatter, Write};
 use std::hash::{Hash, Hasher};
 use std::io;
-use std::io::ErrorKind::UnexpectedEof;
 use std::marker::PhantomData;
 use std::net::IpAddr;
 use strum::{EnumDiscriminants, FromRepr};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Flowspec {
@@ -88,46 +86,36 @@ impl Flowspec {
     buf.extend(buf2);
   }
 
-  pub async fn read<R: AsyncRead + Unpin>(reader: &mut R, afi: Afi) -> Result<Option<Self>> {
-    let mut len_bytes = [0; 2];
-    match reader.read_u8().await {
-      Ok(n) => len_bytes[0] = n,
-      Err(error) if error.kind() == UnexpectedEof => return Ok(None),
-      Err(error) => return Err(error.into()),
+  pub fn read(reader: &mut &[u8], afi: Afi) -> Result<Option<Self>> {
+    if reader.is_empty() {
+      return Ok(None);
     }
-    let len = if len_bytes[0] & 0xf0 == 0xf0 {
-      len_bytes[0] &= 0x0f;
-      len_bytes[1] = reader.read_u8().await?;
-      u16::from_be_bytes(len_bytes)
+    let [first] = read_array(reader)?;
+    let len = if first < 240 {
+      u16::from(first)
     } else {
-      len_bytes[0].into()
+      let [second] = read_array(reader)?;
+      u16::from_be_bytes([first & 0x0f, second])
     };
     if len == 0 {
       return Err(FlowError::Empty.into());
     }
-    let mut flow_reader = reader.take(len.into());
-    let mut inner = BTreeSet::<ComponentStore>::new();
-    // Only the declared length ends a flowspec. EOF before then is truncation.
-    while flow_reader.limit() != 0 {
-      let comp = Component::read(&mut flow_reader, afi).await?;
-      if inner.last().map(|x| x.0.kind() >= comp.kind()).unwrap_or(false) {
-        return Err(FlowError::Unsorted.into()); // also probably duplicate
+    let mut flow_reader = take_bytes(reader, len.into())?;
+    let mut spec = Self::new(afi);
+    while !flow_reader.is_empty() {
+      let comp = Component::read(&mut flow_reader, afi)?;
+      if spec.inner.last().is_some_and(|prev| prev.0.kind() >= comp.kind()) {
+        return Err(FlowError::Unsorted.into());
       }
-      if !comp.is_valid(afi) {
-        return Err(FlowError::Invalid.into());
-      }
-      let kind = comp.kind();
-      if !inner.insert(ComponentStore(comp)) {
-        return Err(FlowError::Duplicate(kind).into());
-      }
+      spec.insert(comp)?;
     }
-    Ok(Some(Self { afi, inner }))
+    Ok(Some(spec))
   }
-  pub async fn read_v4<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Self>> {
-    Self::read(reader, Afi::Ipv4).await
+  pub fn read_v4(reader: &mut &[u8]) -> Result<Option<Self>> {
+    Self::read(reader, Afi::Ipv4)
   }
-  pub async fn read_v6<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Self>> {
-    Self::read(reader, Afi::Ipv6).await
+  pub fn read_v6(reader: &mut &[u8]) -> Result<Option<Self>> {
+    Self::read(reader, Afi::Ipv6)
   }
 
   pub fn components(&self) -> impl Iterator<Item = &Component> {
@@ -305,26 +293,26 @@ impl Component {
     }
   }
 
-  pub async fn read<R: AsyncRead + Unpin>(reader: &mut R, afi: Afi) -> Result<Self> {
+  pub fn read(reader: &mut &[u8], afi: Afi) -> Result<Self> {
     use ComponentKind as CK;
 
-    let kind = reader.read_u8().await?;
+    let [kind] = read_array(reader)?;
     let result = match ComponentKind::from_repr(kind) {
-      Some(CK::DstPrefix) if afi == Afi::Ipv4 => Self::parse_v4_prefix(Self::DstPrefix, reader).await?,
-      Some(CK::SrcPrefix) if afi == Afi::Ipv4 => Self::parse_v4_prefix(Self::SrcPrefix, reader).await?,
-      Some(CK::DstPrefix) if afi == Afi::Ipv6 => Self::parse_v6_prefix_pattern(Self::DstPrefix, reader).await?,
-      Some(CK::SrcPrefix) if afi == Afi::Ipv6 => Self::parse_v6_prefix_pattern(Self::SrcPrefix, reader).await?,
-      Some(CK::Protocol) => Self::Protocol(Ops::read(reader).await?),
-      Some(CK::Port) => Self::Port(Ops::read(reader).await?),
-      Some(CK::DstPort) => Self::DstPort(Ops::read(reader).await?),
-      Some(CK::SrcPort) => Self::SrcPort(Ops::read(reader).await?),
-      Some(CK::IcmpType) => Self::IcmpType(Ops::read(reader).await?),
-      Some(CK::IcmpCode) => Self::IcmpCode(Ops::read(reader).await?),
-      Some(CK::TcpFlags) => Self::TcpFlags(Ops::read(reader).await?),
-      Some(CK::PacketLen) => Self::PacketLen(Ops::read(reader).await?),
-      Some(CK::Dscp) => Self::Dscp(Ops::read(reader).await?),
-      Some(CK::Fragment) => Self::Fragment(Ops::read(reader).await?),
-      Some(CK::FlowLabel) => Self::FlowLabel(Ops::read(reader).await?),
+      Some(CK::DstPrefix) if afi == Afi::Ipv4 => Self::parse_v4_prefix(Self::DstPrefix, reader)?,
+      Some(CK::SrcPrefix) if afi == Afi::Ipv4 => Self::parse_v4_prefix(Self::SrcPrefix, reader)?,
+      Some(CK::DstPrefix) if afi == Afi::Ipv6 => Self::parse_v6_prefix_pattern(Self::DstPrefix, reader)?,
+      Some(CK::SrcPrefix) if afi == Afi::Ipv6 => Self::parse_v6_prefix_pattern(Self::SrcPrefix, reader)?,
+      Some(CK::Protocol) => Self::Protocol(Ops::read(reader)?),
+      Some(CK::Port) => Self::Port(Ops::read(reader)?),
+      Some(CK::DstPort) => Self::DstPort(Ops::read(reader)?),
+      Some(CK::SrcPort) => Self::SrcPort(Ops::read(reader)?),
+      Some(CK::IcmpType) => Self::IcmpType(Ops::read(reader)?),
+      Some(CK::IcmpCode) => Self::IcmpCode(Ops::read(reader)?),
+      Some(CK::TcpFlags) => Self::TcpFlags(Ops::read(reader)?),
+      Some(CK::PacketLen) => Self::PacketLen(Ops::read(reader)?),
+      Some(CK::Dscp) => Self::Dscp(Ops::read(reader)?),
+      Some(CK::Fragment) => Self::Fragment(Ops::read(reader)?),
+      Some(CK::FlowLabel) => Self::FlowLabel(Ops::read(reader)?),
       _ => return Err(FlowError::UnsupportedKind(kind).into()),
     };
     Ok(result)
@@ -356,23 +344,24 @@ impl Component {
     }
   }
 
-  async fn parse_v4_prefix(f: fn(IpPrefix, u8) -> Self, reader: &mut (impl AsyncRead + Unpin)) -> Result<Self> {
-    let (prefix, _) = IpPrefix::read_v4(reader).await?.ok_or_else(|| io::Error::from(UnexpectedEof))?;
+  fn parse_v4_prefix(f: fn(IpPrefix, u8) -> Self, reader: &mut &[u8]) -> Result<Self> {
+    let prefix = IpPrefix::read(reader, Afi::Ipv4)?;
     Ok(f(prefix, 0))
   }
 
-  async fn parse_v6_prefix_pattern(f: fn(IpPrefix, u8) -> Self, reader: &mut (impl AsyncRead + Unpin)) -> Result<Self> {
-    let len = reader.read_u8().await?;
+  fn parse_v6_prefix_pattern(f: fn(IpPrefix, u8) -> Self, reader: &mut &[u8]) -> Result<Self> {
+    let [len] = read_array(reader)?;
     if len > 128 {
       return Err(IpPrefixError { kind: IpWithPrefixErrorKind::PrefixLenTooLong(len, 128).into(), value: None }.into());
     }
-    let offset = reader.read_u8().await?;
+    let [offset] = read_array(reader)?;
     if offset >= len {
       return Err(FlowError::PrefixOffsetTooBig(offset, len).into());
     }
     let mut buf = [0; 16];
     let pattern_bytes = (len - offset).div_ceil(8);
-    reader.read_exact(&mut buf[0..pattern_bytes.into()]).await?;
+    let pattern = take_bytes(reader, pattern_bytes.into())?;
+    buf[..pattern.len()].copy_from_slice(pattern);
     let pattern = u128::from_be_bytes(buf) >> offset;
     let prefix = IpWithPrefix::new(IpAddr::V6(pattern.into()), len).prefix();
     Ok(f(prefix, offset))
@@ -493,23 +482,15 @@ impl<K: OpKind> Ops<K> {
     self.0.last().unwrap().write(buf, true);
   }
 
-  pub async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Self> {
-    let mut inner = Vec::new();
-    let mut first = true;
-    loop {
-      let (mut op, eol) = Op::read(reader).await?;
-      if first {
-        op = op.make_or();
-      }
-      inner.push(op);
-      if eol {
-        break;
-      }
-      first = false;
+  pub fn read(reader: &mut &[u8]) -> io::Result<Self> {
+    let (first, mut eol) = Op::read(reader)?;
+    let mut ops = Self::new(first);
+    while !eol {
+      let (op, last) = Op::read(reader)?;
+      ops.0.push(op);
+      eol = last;
     }
-    assert!(!inner.is_empty());
-    inner[0].flags &= 0b1011_1111; // make sure first is always OR
-    Ok(Self(inner.into()))
+    Ok(ops)
   }
 
   pub fn op(&self, data: u64) -> bool {
@@ -652,14 +633,14 @@ impl<K: OpKind> Op<K> {
     buf[op_pos] = (self.flags & K::FLAGS_MASK) | (len << 4) | (u8::from(eol) << 7);
   }
 
-  async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<(Self, bool)> {
-    let flags = reader.read_u8().await?;
+  fn read(reader: &mut &[u8]) -> io::Result<(Self, bool)> {
+    let [flags] = read_array(reader)?;
     let len = (flags & 0b0011_0000) >> 4;
     let value = match len {
-      0 => reader.read_u8().await?.into(),
-      1 => reader.read_u16().await?.into(),
-      2 => reader.read_u32().await?.into(),
-      3 => reader.read_u64().await?,
+      0 => u8::from_be_bytes(read_array(reader)?).into(),
+      1 => u16::from_be_bytes(read_array(reader)?).into(),
+      2 => u32::from_be_bytes(read_array(reader)?).into(),
+      3 => u64::from_be_bytes(read_array(reader)?),
       _ => unreachable!(),
     };
     let eol = flags & 0b1000_0000 != 0;
@@ -913,25 +894,24 @@ mod tests {
   #[test_case(Afi::Ipv4, &[3]; "missing payload")]
   #[test_case(Afi::Ipv4, &[6, 1, 24, 192, 0, 2]; "truncated after complete prefix")]
   #[test_case(Afi::Ipv6, &[0xf0, 0xf0, 3, 0x81, 6]; "truncated extended length")]
-  #[tokio::test]
-  async fn test_invalid_flowspec_length(afi: Afi, mut bytes: &[u8]) {
-    assert!(Flowspec::read(&mut bytes, afi).await.is_err());
+  fn test_invalid_flowspec_length(afi: Afi, mut bytes: &[u8]) {
+    assert!(Flowspec::read(&mut bytes, afi).is_err());
   }
 
-  #[tokio::test]
-  async fn test_flowspec_boundaries() -> anyhow::Result<()> {
+  #[test]
+  fn test_flowspec_boundaries() -> anyhow::Result<()> {
     // Two complete flowspecs, each with one protocol component.
     let mut bytes = &[3, 3, 0x81, 6, 3, 3, 0x81, 17][..];
     for protocol in [6, 17] {
       let expected = Flowspec::new_v4().with(Component::Protocol(Op::eq(protocol).into()))?;
-      assert_eq!(Flowspec::read_v4(&mut bytes).await?, Some(expected));
+      assert_eq!(Flowspec::read_v4(&mut bytes)?, Some(expected));
     }
-    assert_eq!(Flowspec::read_v4(&mut bytes).await?, None);
+    assert_eq!(Flowspec::read_v4(&mut bytes)?, None);
     Ok(())
   }
 
-  #[tokio::test]
-  async fn test_flowspec() -> anyhow::Result<()> {
+  #[test]
+  fn test_flowspec() -> anyhow::Result<()> {
     use Component::*;
     use ComponentKind as CK;
 
@@ -957,7 +937,7 @@ mod tests {
     println!("{f}");
     println!("{buf:02x?}");
     assert_eq!(buf, buf_expected);
-    assert_eq!(f, Flowspec::read_v6(&mut &buf[..]).await?.unwrap());
+    assert_eq!(f, Flowspec::read_v6(&mut &buf[..])?.unwrap());
 
     Ok(())
   }
@@ -967,9 +947,8 @@ mod tests {
 
   #[test_case(OP_NUM, &[0b00000011, 114, 0b01010100, 2, 2, 0b10000001, 1], &[1, 114, 200], &[0, 2, 514]; "n ge 114 AND n lt 514 OR n eq 1")]
   #[test_case(OP_BIT, &[0b10000001, 0b101], &[85, 1365, 65525, 65535], &[0, 1, 2, 114, 514]; "n bitand 0b101 eq 0b101")]
-  #[tokio::test]
-  async fn test_ops<K: OpKind>(_op: PhantomData<K>, mut seq: &[u8], aye: &[u64], nay: &[u64]) -> anyhow::Result<()> {
-    let ops = Ops::<K>::read(&mut seq).await?;
+  fn test_ops<K: OpKind>(_op: PhantomData<K>, mut seq: &[u8], aye: &[u64], nay: &[u64]) -> anyhow::Result<()> {
+    let ops = Ops::<K>::read(&mut seq)?;
     aye.iter().for_each(|&n| assert!(ops.op(n), "!ops.op({n})"));
     nay.iter().for_each(|&n| assert!(!ops.op(n), "ops.op({n})"));
     Ok(())
