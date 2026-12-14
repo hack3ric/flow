@@ -6,7 +6,7 @@ use crate::net::{Afi, IpPrefix};
 use crate::util::{Intersect, TruthTable, grace};
 use nftables::batch::Batch;
 use nftables::expr::Expression::{Number, String as Str};
-use nftables::helper::{DEFAULT_NFT, NftablesError, apply_ruleset_async, apply_ruleset_raw_async};
+use nftables::helper::{DEFAULT_ARGS, DEFAULT_NFT, NftablesError, apply_ruleset_async, apply_ruleset_raw_async};
 use nftables::schema::{NfCmd, NfListObject};
 use nftables::{expr, schema, stmt, types};
 use serde::{Deserialize, Serialize};
@@ -120,12 +120,35 @@ impl Nftables {
     self.install(batch).await?.pop_first().ok_or(Error::MissingRuleHandle)
   }
 
-  fn delete_rules(&self, batch: &mut Batch<'static>, handles: impl IntoIterator<Item = u32>, actions: Option<&Self>) {
-    for handle in handles {
-      batch.delete(self.rule(Vec::new(), Some(handle)));
-    }
+  fn collect_rules(
+    &self,
+    objects: &mut Vec<NfListObject<'static>>,
+    handles: impl IntoIterator<Item = u32>,
+    actions: Option<&Self>,
+  ) {
+    objects.extend(handles.into_iter().map(|handle| self.rule(Vec::new(), Some(handle))));
     if let Some(chain) = actions {
-      batch.delete(chain.chain_object());
+      objects.push(chain.chain_object());
+    }
+  }
+
+  // A missing handle must not roll back the rest of a withdrawal. The
+  // nftables crate lacks NfCmd::Destroy, so wrap its typed objects ourselves.
+  async fn destroy(objects: Vec<NfListObject<'static>>) -> Result<()> {
+    let commands: Vec<_> = objects.iter().map(|object| serde_json::json!({"destroy": object})).collect();
+    let payload = serde_json::json!({"nftables": commands}).to_string();
+    match apply_ruleset_raw_async(&payload, DEFAULT_NFT, DEFAULT_ARGS).await {
+      Ok(_) => Ok(()),
+      // Older nft or kernel versions may reject destroy. Preserve ordinary
+      // withdrawals on those systems.
+      Err(NftablesError::NftFailed { .. }) => {
+        let mut batch = Batch::new();
+        for object in objects {
+          batch.delete(object);
+        }
+        Ok(apply_ruleset_async(&batch.to_nftables()).await?)
+      }
+      Err(error) => Err(error.into()),
     }
   }
 
@@ -134,23 +157,20 @@ impl Nftables {
     handles: impl IntoIterator<Item = u32>,
     actions: Option<&Self>,
   ) -> Result<()> {
-    let mut batch = Batch::new();
-    self.delete_rules(&mut batch, handles, actions);
-    Ok(apply_ruleset_async(&batch.to_nftables()).await?)
+    let mut objects = Vec::new();
+    self.collect_rules(&mut objects, handles, actions);
+    Self::destroy(objects).await
   }
 
   pub async fn terminate(self, actions: impl ExactSizeIterator<Item = (BTreeSet<u32>, Self)>) {
     // An external jump may keep the main chain busy. Its deletion must
     // not roll back the removal of our redirects.
     if actions.len() != 0 {
-      let mut batch = Batch::new();
+      let mut objects = Vec::new();
       for (handles, chain) in actions {
-        self.delete_rules(&mut batch, handles, Some(&chain));
+        self.collect_rules(&mut objects, handles, Some(&chain));
       }
-      grace(
-        apply_ruleset_async(&batch.to_nftables()).await,
-        "failed to delete action chains",
-      );
+      grace(Self::destroy(objects).await, "failed to delete action chains");
     }
     let mut batch = Batch::new();
     batch.delete(self.chain_object());

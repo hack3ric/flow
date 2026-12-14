@@ -702,6 +702,39 @@ async fn test_dscp_not_equal_zero() -> anyhow::Result<()> {
 }
 
 #[apply(test_local!)]
+async fn test_withdraw_with_missing_rule() -> anyhow::Result<()> {
+  use TrafficFilterAction::*;
+  let table_id = 0xffff0465;
+  let (mut kernel, handle, name) = redirect_kernel(table_id).await?;
+  let other = Flowspec::new_v4().with(Component::DstPort(Op::eq(80).into()))?;
+  kernel.apply(&other, None, &RouteInfo::default()).await?;
+  let original = table_rules(Ipv4, &name).await?;
+
+  // A port match installs separate source and destination rules. Losing one
+  // must not prevent withdrawal of the other or its optional action chain.
+  let spec = Flowspec::new_v4().with(Component::Port(Op::eq(443).into()))?;
+  for action in [
+    TrafficRateBytes { desc: 0, rate: 0. },
+    TrafficRateBytes { desc: 0, rate: 100. },
+    RedirectToIp { ip: "192.0.2.1".parse()?, copy: false },
+  ] {
+    let id = kernel.apply(&spec, None, &with_actions([action])).await?;
+    assert_eq!(id.rules.len(), 2);
+    let missing = id.rules.first().unwrap();
+    let status = tokio::process::Command::new("nft")
+      .arg(format!("delete rule ip {name} {name} handle {missing}"))
+      .status()
+      .await?;
+    assert!(status.success());
+    kernel.remove(&id).await;
+    assert_eq!(table_rules(Ipv4, &name).await?, original);
+  }
+  assert!(get_ip_route(&handle, IpVersion::V4, table_id).await?.is_empty());
+  kernel.terminate().await;
+  Ok(())
+}
+
+#[apply(test_local!)]
 async fn test_rule_handles_are_scoped_to_family() -> anyhow::Result<()> {
   let (mut kernel, _, name) = redirect_kernel(0xffff00d0).await?;
   let v4 = Flowspec::new_v4().with(Component::DstPrefix("192.0.2.0/24".parse()?, 0))?;
