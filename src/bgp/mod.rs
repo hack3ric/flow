@@ -132,22 +132,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
   }
 
   pub async fn next_event(&mut self) -> Result<SessionEvent> {
-    match &mut self.state {
-      Idle | Connect | Active => pending().await,
-      OpenSent { stream, deadline } => select! {
-        biased;
-        _ = sleep_until(*deadline) => Ok(SessionEvent::Tick(Instant::now())),
-        frame = self.reader.read_frame(stream) => Ok(SessionEvent::Message(frame?)),
-      },
-      OpenConfirm { stream, timers, .. } => select! {
-        frame = self.reader.read_frame(stream) => Ok(SessionEvent::Message(frame?)),
-        inst = Timers::next_tick(timers) => Ok(SessionEvent::Tick(inst)),
-      },
-      Established { stream, timers, .. } => select! {
-        frame = self.reader.read_frame(stream) => Ok(SessionEvent::Message(frame?)),
-        inst = Timers::next_tick(timers) => Ok(SessionEvent::Tick(inst)),
-        event = self.routes.next_event() => Ok(SessionEvent::Kernel(event)),
-      },
+    let peer = async {
+      match &mut self.state {
+        Idle | Connect | Active => pending().await,
+        OpenSent { stream, deadline } => select! {
+          biased;
+          _ = sleep_until(*deadline) => Ok(SessionEvent::Tick(Instant::now())),
+          frame = self.reader.read_frame(stream) => Ok(SessionEvent::Message(frame?)),
+        },
+        OpenConfirm { stream, timers, .. } | Established { stream, timers, .. } => select! {
+          frame = self.reader.read_frame(stream) => Ok(SessionEvent::Message(frame?)),
+          inst = Timers::next_tick(timers) => Ok(SessionEvent::Tick(inst)),
+        },
+      }
+    };
+    // Failed withdrawals can still need retries after a peer disconnects.
+    select! {
+      event = peer => event,
+      event = self.routes.next_event() => Ok(SessionEvent::Kernel(event)),
     }
   }
 
@@ -260,10 +262,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
         Idle | Connect | Active => unreachable!("timer event in state without timers"),
       },
-      SessionEvent::Kernel(event) => {
-        debug_assert!(matches!(self.state, Established { .. }));
-        self.routes.process(event).await?;
-      }
+      SessionEvent::Kernel(event) => self.routes.process(event).await?,
     }
     Ok(())
   }

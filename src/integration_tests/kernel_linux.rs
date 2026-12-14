@@ -740,6 +740,76 @@ async fn test_withdraw_with_missing_rule() -> anyhow::Result<()> {
   Ok(())
 }
 
+async fn pin_action_chain(name: &str, chain: &str) -> anyhow::Result<()> {
+  // An external reference keeps the action chain busy and rolls back
+  // the entire withdrawal, including deletion of the original jump.
+  let status = tokio::process::Command::new("nft")
+    .arg(format!(
+      "add chain ip6 {name} pin; add rule ip6 {name} pin jump {chain}"
+    ))
+    .status()
+    .await?;
+  assert!(status.success());
+  Ok(())
+}
+
+async fn unpin_action_chain(name: &str) -> anyhow::Result<()> {
+  let status = tokio::process::Command::new("nft")
+    .arg(format!("delete chain ip6 {name} pin"))
+    .status()
+    .await?;
+  assert!(status.success());
+  Ok(())
+}
+
+#[apply(test_local!)]
+async fn test_retry_withdrawal_after_disconnect() -> anyhow::Result<()> {
+  use crate::bgp::msg::{Message, MessageSend, OpenMessage};
+  use crate::bgp::{Error, Session, SessionEvent, State};
+  use tokio::io::{AsyncWriteExt, duplex};
+
+  ensure_root();
+  ensure_loopback_up().await?;
+  let (name, _, cli) = prepare_kernel_test(0xffff01d0).await?;
+  let Command::Run(mut args) = cli.command else {
+    unreachable!()
+  };
+  args.kernel.rtnl.route_scan_time = 1;
+  let (tx, _rx) = tokio::sync::mpsc::channel(1);
+  let mut session = Session::new(args, tx).await?;
+  let (stream, mut peer) = duplex(1024);
+  session.accept(stream, "[::1]:179".parse()?).await?;
+  OpenMessage::with_caps(65000, 0, 1).send(&mut peer).await?;
+  Message::Keepalive.send(&mut peer).await?;
+
+  // A shared limit creates an action chain without starting netlink monitoring.
+  let mut update = vec![0xff; 16];
+  update.extend([0, 53, 2, 0, 0, 0, 30]);
+  update.extend([0x80, 14, 9, 0, 2, 133, 0, 0, 3, 4, 0x81, 80]); // IPv6 port 80
+  update.extend([0x40, 1, 1, 0, 0x40, 2, 0]); // ORIGIN and AS_PATH
+  update.extend([0xc0, 16, 8, 0x80, 6, 0, 0, 0x3f, 0x80, 0, 0]); // 1 byte/s
+  peer.write_all(&update).await?;
+  for _ in 0..3 {
+    let event = session.next_event().await;
+    session.handle_event(event).await?;
+  }
+  let rules = table_rules(Ipv6, &name).await?;
+  pin_action_chain(&name, action_chain(&rules[&name][0].expr)).await?;
+  drop(peer);
+  let event = session.next_event().await;
+  assert!(matches!(session.handle_event(event).await, Err(Error::Io(_))));
+  assert!(matches!(session.state(), State::Active));
+  assert_eq!(table_rules(Ipv6, &name).await?[&name], rules[&name]);
+
+  unpin_action_chain(&name).await?;
+  let event = tokio::time::timeout(Duration::from_secs(3), session.next_event()).await??;
+  assert!(matches!(event, SessionEvent::Kernel(KernelEvent::Rescan)));
+  session.handle_event(Ok(event)).await?;
+  assert_eq!(table_rules(Ipv6, &name).await?, BTreeMap::from([(name, vec![])]));
+  session.terminate().await;
+  Ok(())
+}
+
 #[apply(test_local!)]
 async fn test_failed_withdrawal_reserves_mark_until_retry() -> anyhow::Result<()> {
   let table = 0xffff01c0;
@@ -752,15 +822,7 @@ async fn test_failed_withdrawal_reserves_mark_until_retry() -> anyhow::Result<()
   let chain = action_chain(&rules[&name][0].expr);
   assert_eq!(*rules[chain][0].expr, redirect_rule(table));
 
-  // An external reference keeps the action chain busy and rolls back
-  // the entire withdrawal, including deletion of the original jump.
-  let status = tokio::process::Command::new("nft")
-    .arg(format!(
-      "add chain ip6 {name} pin; add rule ip6 {name} pin jump {chain}"
-    ))
-    .status()
-    .await?;
-  assert!(status.success());
+  pin_action_chain(&name, chain).await?;
   kernel.remove(&old).await;
   assert_eq!(table_rules(Ipv6, &name).await?[&name], rules[&name]);
   assert!(get_ip_route(&handle, IpVersion::V6, table).await?.is_empty());
@@ -772,11 +834,7 @@ async fn test_failed_withdrawal_reserves_mark_until_retry() -> anyhow::Result<()
   kernel.remove(&new).await;
 
   // Cleanup must still run with no active forwarding entries left.
-  let status = tokio::process::Command::new("nft")
-    .arg(format!("delete chain ip6 {name} pin"))
-    .status()
-    .await?;
-  assert!(status.success());
+  unpin_action_chain(&name).await?;
   kernel.process(KernelEvent::Rescan).await?;
   assert_eq!(table_rules(Ipv6, &name).await?, BTreeMap::from([(name, vec![])]));
   let rule = make_ip_rule_mark(IpVersion::V6, 100, table, table);
