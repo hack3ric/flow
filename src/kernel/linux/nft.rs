@@ -6,8 +6,11 @@ use crate::net::{Afi, IpPrefix};
 use crate::util::{Intersect, TruthTable, grace};
 use nftables::batch::Batch;
 use nftables::expr::Expression::{Number, String as Str};
-use nftables::helper::{DEFAULT_ARGS, DEFAULT_NFT, NftablesError, apply_ruleset_async, apply_ruleset_raw_async};
-use nftables::schema::{NfCmd, NfListObject};
+use nftables::helper::{
+  DEFAULT_ARGS, DEFAULT_NFT, NftablesError, apply_ruleset_async, apply_ruleset_raw_async,
+  get_current_ruleset_with_args_async,
+};
+use nftables::schema::{FlushObject, NfCmd, NfListObject, NfObject};
 use nftables::{expr, schema, stmt, types};
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec, smallvec_inline};
@@ -53,16 +56,56 @@ impl Nftables {
     };
     let pair = (add(types::NfFamily::IP), add(types::NfFamily::IP6));
     apply_ruleset_async(&batch.to_nftables()).await?;
+
+    // Detach old marks in both families before any table ID can be reused.
+    // Keep the main chains themselves so external jumps remain valid.
+    let mut flush = Batch::new();
+    let mut obsolete = Vec::new();
+    for (nft, family) in [(&pair.0, "ip"), (&pair.1, "ip6")] {
+      let args = ["-ns", "list", "chain", family, &table, &chain];
+      let rules = get_current_ruleset_with_args_async(DEFAULT_NFT, args).await?;
+      let mut targets = BTreeSet::new();
+      for object in rules.objects.iter() {
+        if let NfObject::ListObject(NfListObject::Rule(rule)) = object
+          && let Some(stmt::Statement::Jump(jump)) = rule.expr.last()
+          && Self::is_action_chain(&jump.target)
+        {
+          targets.insert(jump.target.clone());
+        }
+      }
+      flush.add_cmd(NfCmd::Flush(FlushObject::Chain(nft.chain_spec())));
+      for target in targets {
+        let actions = Self { family: nft.family, table: table.clone(), chain: target };
+        flush.add_cmd(NfCmd::Flush(FlushObject::Chain(actions.chain_spec())));
+        obsolete.push(actions.chain_object());
+      }
+    }
+    apply_ruleset_async(&flush.to_nftables()).await?;
+    // A busy auxiliary chain must not roll back the flush.
+    if !obsolete.is_empty() {
+      grace(Self::destroy(obsolete).await, "failed to delete stale action chains");
+    }
     Ok(pair)
   }
 
+  fn is_action_chain(name: &str) -> bool {
+    let Some((pid, id)) = name.strip_prefix("flow_").and_then(|s| s.split_once('_')) else {
+      return false;
+    };
+    pid.parse::<u32>().is_ok() && id.parse::<u64>().is_ok()
+  }
+
   fn chain_object(&self) -> NfListObject<'static> {
-    NfListObject::Chain(schema::Chain {
+    NfListObject::Chain(self.chain_spec())
+  }
+
+  fn chain_spec(&self) -> schema::Chain<'static> {
+    schema::Chain {
       family: self.family,
       table: self.table.clone(),
       name: self.chain.clone(),
       ..Default::default()
-    })
+    }
   }
 
   pub(super) fn action_chain(&self, batch: &mut Batch<'static>) -> Self {

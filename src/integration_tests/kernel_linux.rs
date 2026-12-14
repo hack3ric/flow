@@ -515,6 +515,43 @@ async fn close_output_kernel(kernel: Linux, afi: Afi, name: &str) -> anyhow::Res
 }
 
 #[apply(test_local!)]
+async fn test_restart_clears_stale_marks() -> anyhow::Result<()> {
+  ensure_root();
+  let (name, _, cli) = prepare_kernel_test(0xffff01b0).await?;
+  let Command::Run(args) = cli.command else {
+    unreachable!()
+  };
+  let old = Linux::new(args.kernel.clone()).await?;
+  for family in ["ip", "ip6"] {
+    let status = tokio::process::Command::new("nft")
+      .arg(format!(
+        "add chain {family} {name} entry; add rule {family} {name} entry jump {name}; \
+         add chain {family} {name} flow_123_0; add rule {family} {name} flow_123_0 meta mark set 0xffff01b0 accept; \
+         add rule {family} {name} {name} tcp dport 80 jump flow_123_0; \
+         add rule {family} {name} {name} udp dport 80 jump flow_123_0"
+      ))
+      .status()
+      .await?;
+    assert!(status.success());
+  }
+  drop(old); // Simulate a restart without terminate().
+  let kernel = Linux::new(args.kernel).await?;
+  for afi in [Ipv4, Ipv6] {
+    let chains = table_rules(afi, &name).await?;
+    assert_eq!(chains.len(), 2);
+    assert!(chains[&name].is_empty());
+    assert_eq!(action_chain(&chains["entry"][0].expr), name);
+    let status = tokio::process::Command::new("nft")
+      .arg(format!("delete chain {} {name} entry", family_name(afi)))
+      .status()
+      .await?;
+    assert!(status.success());
+  }
+  kernel.terminate().await;
+  Ok(())
+}
+
+#[apply(test_local!)]
 async fn test_shutdown_with_external_jump() -> anyhow::Result<()> {
   use crate::bgp::nlri::Nlri;
   use crate::bgp::route::Routes;

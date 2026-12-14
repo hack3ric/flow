@@ -356,7 +356,7 @@ pub struct KernelArgs {
 
   /// Chain name used in each family.
   ///
-  /// Flow removes both chains when the program exits.
+  /// Flow owns both chains, flushes them at startup and removes them at exit.
   #[arg(long, default_value_t = Cow::Borrowed("flowspecs"))]
   pub chain: Cow<'static, str>,
 
