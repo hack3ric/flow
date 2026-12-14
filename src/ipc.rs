@@ -1,5 +1,5 @@
 use crate::args::RunArgs;
-use crate::bgp::route::Routes;
+use crate::bgp::route::RouteTable;
 use crate::bgp::{Session, StateView};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,12 +33,18 @@ impl Session<BufReader<TcpStream>> {
   pub async fn write_states(&self, writer: &mut (impl AsyncWrite + Unpin)) -> anyhow::Result<()> {
     writer.write_all(&postcard::to_allocvec_cobs(self.config())?).await?;
     writer.write_all(&postcard::to_allocvec_cobs(&self.state().view())?).await?;
-    writer.write_all(&postcard::to_allocvec_cobs(self.routes())?).await?;
+    // Older clients expect a kernel adapter after the two route maps.
+    // Its Noop variant is a single zero byte, ignored by newer clients.
+    let routes = (self.route_table(), 0u8);
+    writer.write_all(&postcard::to_allocvec_cobs(&routes)?).await?;
     Ok(())
   }
 }
 
-pub async fn get_states(path: impl AsRef<Path>, buf: &mut Vec<u8>) -> anyhow::Result<(RunArgs, StateView<'_>, Routes)> {
+pub async fn get_states(
+  path: impl AsRef<Path>,
+  buf: &mut Vec<u8>,
+) -> anyhow::Result<(RunArgs, StateView<'_>, RouteTable)> {
   let mut stream = UnixStream::connect(path).await?;
   stream.read_to_end(buf).await?;
   let (config, buf) = postcard::take_from_bytes_cobs(buf)?;

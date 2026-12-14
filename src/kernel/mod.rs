@@ -58,7 +58,7 @@ pub trait Kernel: Sized {
 }
 
 /// Adapter of different `Kernel` implementations.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub enum KernelAdapter {
   /// Do nothing.
   Noop,

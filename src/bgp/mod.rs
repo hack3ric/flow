@@ -16,7 +16,7 @@ use msg::OpenError::*;
 use msg::{Message, MessageReader, MessageSend, Notification, OpenMessage, SendAndReturn, UpdateError};
 use nlri::{Nlri, NlriContent, NlriError, NlriKind};
 use replace_with::replace_with_or_abort;
-use route::Routes;
+use route::{RouteTable, Routes};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::min;
@@ -108,8 +108,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
   pub fn state(&self) -> &State<S> {
     &self.state
   }
-  pub fn routes(&self) -> &Routes {
-    &self.routes
+  pub fn route_table(&self) -> &RouteTable {
+    &self.routes.table
   }
 
   pub async fn accept(&mut self, mut stream: S, addr: SocketAddr) -> Result<()> {

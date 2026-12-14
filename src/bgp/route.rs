@@ -2,42 +2,47 @@ use super::flow::Flowspec;
 use super::nlri::{NextHop, Nlri, NlriContent};
 use crate::kernel::{self, Kernel, KernelAdapter, KernelHandle};
 use crate::net::IpPrefix;
-use crate::util::{BOLD, FG_BLUE_BOLD, FG_GREEN_BOLD, MaybeRc, RESET};
 use either::Either;
 use itertools::Itertools;
-use log::{Level, LevelFilter, warn};
+use log::warn;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Debug, Display, Formatter};
-use std::mem::swap;
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::rc::Rc;
 use strum::{EnumDiscriminants, FromRepr};
 
-/// Route storage for a session.
-#[derive(Debug, Serialize, Deserialize)]
+/// Routes and rule identifiers reported by `flow show`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RouteTable {
+  pub(crate) unicast: BTreeMap<IpPrefix, (NextHop, Rc<RouteInfo<'static>>)>,
+  pub(crate) flow: BTreeMap<Flowspec, (KernelHandle, Rc<RouteInfo<'static>>)>,
+}
+
+/// Keeps the session's route table in sync with the kernel.
+#[derive(Debug)]
 pub struct Routes {
-  unicast: BTreeMap<IpPrefix, (NextHop, MaybeRc<RouteInfo<'static>>)>,
-  flow: BTreeMap<Flowspec, (KernelHandle, MaybeRc<RouteInfo<'static>>)>,
+  pub(super) table: RouteTable,
   kernel: KernelAdapter,
 }
 
 impl Routes {
   pub fn new(kernel: KernelAdapter) -> Self {
-    Self { unicast: BTreeMap::new(), flow: BTreeMap::new(), kernel }
+    Self { table: RouteTable::default(), kernel }
   }
 
   pub async fn commit(&mut self, nlri: Nlri, info: Rc<RouteInfo<'static>>) {
     match nlri.content {
       NlriContent::Unicast { prefixes, next_hop } => self
+        .table
         .unicast
-        .extend(prefixes.into_iter().map(|p| (p, (next_hop, MaybeRc::Rc(info.clone()))))),
+        .extend(prefixes.into_iter().map(|p| (p, (next_hop, info.clone())))),
       NlriContent::Flow { specs } => {
         for spec in specs {
-          let before = self.flow.range(&spec..).next().map(|(_, (handle, _))| handle);
+          let before = self.table.flow.range(&spec..).next().map(|(_, (handle, _))| handle);
           let id = match self.kernel.apply(&spec, before, &info).await {
             Ok(id) => id,
             Err(error) => {
@@ -46,14 +51,8 @@ impl Routes {
               continue;
             }
           };
-          match self.flow.entry(spec) {
-            Entry::Vacant(e) => {
-              e.insert((id, MaybeRc::Rc(info.clone())));
-            }
-            Entry::Occupied(mut e) => {
-              let (id, _) = e.insert((id, MaybeRc::Rc(info.clone())));
-              self.kernel.remove(&id).await;
-            }
+          if let Some((old, _)) = self.table.flow.insert(spec, (id, info.clone())) {
+            self.kernel.remove(&old).await;
           }
         }
       }
@@ -62,9 +61,11 @@ impl Routes {
 
   pub async fn withdraw(&mut self, nlri: Nlri) {
     match nlri.content {
-      NlriContent::Unicast { prefixes, .. } => prefixes
-        .into_iter()
-        .for_each(|p| self.unicast.remove(&p).map(|_| ()).unwrap_or(())),
+      NlriContent::Unicast { prefixes, .. } => {
+        for prefix in prefixes {
+          self.table.unicast.remove(&prefix);
+        }
+      }
       NlriContent::Flow { specs } => {
         for s in specs {
           self.withdraw_spec(s).await;
@@ -74,16 +75,13 @@ impl Routes {
   }
 
   pub async fn withdraw_all(&mut self) {
-    self.unicast.clear();
-    let mut flow = BTreeMap::new();
-    swap(&mut flow, &mut self.flow);
-    for (_, (handle, _)) in flow {
+    for (handle, _) in mem::take(&mut self.table).flow.into_values() {
       self.kernel.remove(&handle).await;
     }
   }
 
   async fn withdraw_spec(&mut self, spec: Flowspec) {
-    let Some((handle, _)) = self.flow.remove(&spec) else {
+    let Some((handle, _)) = self.table.flow.remove(&spec) else {
       return;
     };
     self.kernel.remove(&handle).await;
@@ -97,68 +95,9 @@ impl Routes {
     self.kernel.process(event).await
   }
 
-  pub fn print(&self, verbosity: LevelFilter) {
-    fn print_info(info: &RouteInfo) {
-      println!("  {BOLD}Origin:{RESET} {}", info.origin);
-      if !info.as_path.is_empty() {
-        println!("  {BOLD}AS Path:{RESET} {}", info.as_path.iter().format(", "));
-      }
-      if !info.comm.is_empty() {
-        println!("  {BOLD}Communities:{RESET} {}", info.comm.iter().format(", "));
-      }
-      if !info.ext_comm.is_empty() {
-        println!(
-          "  {BOLD}Extended Communities:{RESET} {}",
-          info.ext_comm.iter().format(", "),
-        );
-      }
-      if !info.ipv6_ext_comm.is_empty() {
-        println!(
-          "  {BOLD}IPv6 Specific Extended Communities:{RESET} {}",
-          info.ipv6_ext_comm.iter().format(", "),
-        );
-      }
-      if !info.large_comm.is_empty() {
-        println!(
-          "  {BOLD}Large Communities:{RESET} {}",
-          info.large_comm.iter().format(", "),
-        );
-      }
-    }
-
-    if verbosity >= Level::Debug {
-      for (prefix, (next_hop, info)) in &self.unicast {
-        println!("{FG_BLUE_BOLD}Unicast{RESET} {prefix}");
-        println!("  {BOLD}Next Hop:{RESET} {next_hop}");
-        print_info(info);
-        println!();
-      }
-    }
-
-    for (spec, (index, info)) in &self.flow {
-      println!("{FG_GREEN_BOLD}Flowspec{RESET} {spec}");
-      if verbosity >= Level::Debug {
-        println!("  {BOLD}Kernel Rule ID:{RESET} {index}");
-        print!("  {BOLD}Hex Representation:{RESET} ");
-        let mut buf = Vec::new();
-        spec.write(&mut buf);
-        println!("{:02x}", buf.iter().format(""));
-      }
-      print_info(info);
-      println!();
-    }
-  }
-
-  #[cfg(test)]
-  pub fn flow_len(&self) -> usize {
-    self.flow.len()
-  }
-
   pub async fn terminate(&mut self) {
     self.withdraw_all().await;
-    let mut kernel = KernelAdapter::Noop;
-    std::mem::swap(&mut kernel, &mut self.kernel);
-    kernel.terminate().await;
+    mem::replace(&mut self.kernel, KernelAdapter::Noop).terminate().await;
   }
 }
 
@@ -605,6 +544,33 @@ impl Display for LargeCommunity {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::bgp::flow::Component;
+  use crate::net::Afi;
+
+  #[tokio::test]
+  async fn route_table_round_trip() -> anyhow::Result<()> {
+    let mut routes = Routes::new(KernelAdapter::Noop);
+    let prefix = "192.0.2.0/24".parse()?;
+    let next_hop = NextHop::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let spec = Flowspec::new_v4().with(Component::DstPrefix(prefix, 0))?;
+    let unicast = Nlri::new_route(Afi::Ipv4, [prefix].into(), Some(next_hop))?;
+    let flow = Nlri::new_flow(Afi::Ipv4, smallvec::smallvec![spec.clone()])?;
+    let info = Rc::new(RouteInfo { origin: Origin::Igp, local_pref: Some(100), ..Default::default() });
+    routes.commit(unicast, info.clone()).await;
+    routes.commit(flow, info.clone()).await;
+    assert!(Rc::ptr_eq(
+      &routes.table.unicast[&prefix].1,
+      &routes.table.flow[&spec].1
+    ));
+
+    let mut bytes = postcard::to_allocvec_cobs(&routes.table)?;
+    routes.withdraw_all().await;
+    assert!(routes.table.unicast.is_empty() && routes.table.flow.is_empty());
+    let table: RouteTable = postcard::from_bytes_cobs(&mut bytes)?;
+    assert_eq!(table.unicast[&prefix], (next_hop, info.clone()));
+    assert_eq!(table.flow[&spec], (KernelHandle::Noop, info));
+    Ok(())
+  }
 
   #[test]
   fn ipv4_redirect_communities() {

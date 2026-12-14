@@ -12,7 +12,6 @@ use nftables::helper::{
 };
 use nftables::schema::{FlushObject, NfCmd, NfListObject, NfObject};
 use nftables::{expr, schema, stmt, types};
-use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec, smallvec_inline};
 use std::borrow::Cow;
 use std::cmp::{Ordering, min};
@@ -22,7 +21,7 @@ use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Nftables {
   family: types::NfFamily,
   table: Cow<'static, str>,

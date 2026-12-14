@@ -12,6 +12,7 @@ pub mod integration_tests;
 use anstyle::{Reset, Style};
 use anyhow::Context;
 use args::{Cli, Command, RunArgs, ShowArgs};
+use bgp::route::{RouteInfo, RouteTable};
 use bgp::{Session, StateView};
 use clap::Parser;
 use env_logger::fmt::Formatter;
@@ -25,7 +26,7 @@ use std::path::Path;
 use tokio::io::BufReader;
 use tokio::net::TcpListener;
 use tokio::select;
-use util::{BOLD, FG_GREEN_BOLD, RESET};
+use util::{BOLD, FG_BLUE_BOLD, FG_GREEN_BOLD, RESET};
 
 #[cfg(test)]
 use {
@@ -189,8 +190,60 @@ async fn show(_args: ShowArgs, verbosity: LevelFilter, sock_path: &Path) -> anyh
   }
   println!();
 
-  routes.print(verbosity);
+  print_routes(&routes, verbosity);
   Ok(())
+}
+
+fn print_routes(routes: &RouteTable, verbosity: LevelFilter) {
+  fn print_info(info: &RouteInfo) {
+    println!("  {BOLD}Origin:{RESET} {}", info.origin);
+    if !info.as_path.is_empty() {
+      println!("  {BOLD}AS Path:{RESET} {}", info.as_path.iter().format(", "));
+    }
+    if !info.comm.is_empty() {
+      println!("  {BOLD}Communities:{RESET} {}", info.comm.iter().format(", "));
+    }
+    if !info.ext_comm.is_empty() {
+      println!(
+        "  {BOLD}Extended Communities:{RESET} {}",
+        info.ext_comm.iter().format(", "),
+      );
+    }
+    if !info.ipv6_ext_comm.is_empty() {
+      println!(
+        "  {BOLD}IPv6 Specific Extended Communities:{RESET} {}",
+        info.ipv6_ext_comm.iter().format(", "),
+      );
+    }
+    if !info.large_comm.is_empty() {
+      println!(
+        "  {BOLD}Large Communities:{RESET} {}",
+        info.large_comm.iter().format(", "),
+      );
+    }
+  }
+
+  if verbosity >= Level::Debug {
+    for (prefix, (next_hop, info)) in &routes.unicast {
+      println!("{FG_BLUE_BOLD}Unicast{RESET} {prefix}");
+      println!("  {BOLD}Next Hop:{RESET} {next_hop}");
+      print_info(info);
+      println!();
+    }
+  }
+
+  for (spec, (index, info)) in &routes.flow {
+    println!("{FG_GREEN_BOLD}Flowspec{RESET} {spec}");
+    if verbosity >= Level::Debug {
+      println!("  {BOLD}Kernel Rule ID:{RESET} {index}");
+      print!("  {BOLD}Hex Representation:{RESET} ");
+      let mut buf = Vec::new();
+      spec.write(&mut buf);
+      println!("{:02x}", buf.iter().format(""));
+    }
+    print_info(info);
+    println!();
+  }
 }
 
 fn format_log(f: &mut Formatter, record: &Record<'_>) -> io::Result<()> {

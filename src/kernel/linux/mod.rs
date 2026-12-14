@@ -20,21 +20,16 @@ use std::net::IpAddr;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Linux {
   nft4: Nftables,
   nft6: Nftables,
-  #[serde(skip)]
   rtnl: Option<Box<RtNetlink>>,
-  #[serde(skip)]
   retry_at: Option<Instant>,
   rtnl_args: RtNetlinkArgs,
-  #[serde(skip)]
   forwarding: BTreeMap<LinuxHandle, ForwardingState>,
-  #[serde(skip)]
   withdrawals: BTreeMap<LinuxHandle, Withdrawal>,
   // Shared limits without forwarding targets need no netlink monitoring.
-  #[serde(skip)]
   rate_chains: BTreeMap<LinuxHandle, Nftables>,
 }
 

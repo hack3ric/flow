@@ -60,7 +60,7 @@ async fn test_order() -> anyhow::Result<()> {
   let (_, _, routes) = get_states(get_sock_path(&sock_dir)?, &mut state_buf).await?;
   close_cli(chans).await;
 
-  assert_eq!(routes.flow_len(), 5);
+  assert_eq!(routes.flow.len(), 5);
   assert_eq!(result, [
     vec![
       prefix_stmt("daddr", "10.0.0.0/10".parse()?).unwrap(),
