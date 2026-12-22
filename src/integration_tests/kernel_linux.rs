@@ -590,6 +590,7 @@ async fn test_ipv4_fragment_matching() -> anyhow::Result<()> {
 
 #[apply(test_local!)]
 async fn test_ipv6_fragment_matching() -> anyhow::Result<()> {
+  use Component::{Fragment, TcpFlags};
   use nix::errno::Errno;
   use nix::sys::socket::{AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn6, sendto, socket};
   use std::os::fd::AsRawFd;
@@ -602,33 +603,51 @@ async fn test_ipv6_fragment_matching() -> anyhow::Result<()> {
     SockProtocol::Raw,
   )?;
   let addr = SockaddrIn6::from(std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0));
-  let mut packet = [0u8; 56]; // IPv6 header, optional Fragment header and eight bytes of payload
+  let mut packet = [0u8; 72]; // IPv6 header, optional Fragment header and 24 bytes of TCP data
   packet[..4].copy_from_slice(&0x60012345u32.to_be_bytes());
   packet[7] = 64;
   packet[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
   packet[24..40].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
-  packet[40] = 253; // Experimental next header
   let drop = with_actions([TrafficFilterAction::TrafficRatePackets { desc: 0, rate: 0. }]);
 
   // No Fragment header, atomic, first, middle, last.
   let headers = [None, Some(0u16), Some(1), Some(9), Some(16)];
-  for (ops, expected) in [
-    (Op::any(Op::FIRST_FRAG).into(), [false, false, true, false, false]),
-    (Op::any(Op::IS_FRAG).into(), [false, false, false, true, true]),
-    (Op::any(Op::LAST_FRAG).into(), [false, false, false, false, true]),
-    (Op::not_any(Op::FIRST_FRAG).into(), [true, true, false, true, true]),
-    (Op::not_any(Op::IS_FRAG).into(), [true, true, true, false, false]),
-    (Op::any(Op::IS_FRAG).and(Op::not_any(Op::LAST_FRAG)), [
+  for (component, expected) in [
+    (Fragment(Op::any(Op::FIRST_FRAG).into()), [
+      false, false, true, false, false,
+    ]),
+    (Fragment(Op::any(Op::IS_FRAG).into()), [false, false, false, true, true]),
+    (Fragment(Op::any(Op::LAST_FRAG).into()), [
+      false, false, false, false, true,
+    ]),
+    (Fragment(Op::not_any(Op::FIRST_FRAG).into()), [
+      true, true, false, true, true,
+    ]),
+    (Fragment(Op::not_any(Op::IS_FRAG).into()), [
+      true, true, true, false, false,
+    ]),
+    (Fragment(Op::any(Op::IS_FRAG).and(Op::not_any(Op::LAST_FRAG))), [
       false, false, false, true, false,
     ]),
+    (TcpFlags(Op::all(0).into()), [true, true, true, false, false]),
   ] {
-    let spec = Flowspec::try_from_components(Ipv6, [Component::Fragment(ops)])?;
+    let spec = Flowspec::try_from_components(Ipv6, [component])?;
     let id = kernel.apply(&spec, None, &drop).await?;
     for (header, matched) in headers.into_iter().zip(expected) {
-      packet[5] = if header.is_some() { 16 } else { 8 };
-      packet[6] = if header.is_some() { 44 } else { 253 };
-      packet[42..44].copy_from_slice(&header.unwrap_or_default().to_be_bytes());
-      let bytes = &packet[..40 + usize::from(packet[5])];
+      packet[40..].fill(0);
+      let tcp = if let Some(header) = header {
+        packet[5] = 32;
+        packet[6] = 44;
+        packet[40] = 6;
+        packet[42..44].copy_from_slice(&header.to_be_bytes());
+        48
+      } else {
+        packet[5] = 24;
+        packet[6] = 6;
+        40
+      };
+      packet[tcp + 12] = 0x50; // TCP data offset
+      let bytes = &packet[..tcp + 24];
       let result = sendto(sock.as_raw_fd(), bytes, &addr, MsgFlags::empty());
       let expected = if matched { Err(Errno::EPERM) } else { Ok(bytes.len()) };
       assert_eq!(result, expected, "{spec}, fragment header {header:?}");
@@ -692,11 +711,18 @@ async fn test_transport_protocols() -> anyhow::Result<()> {
   let spec = Flowspec::try_from_components(Ipv4, [Component::TcpFlags(ops)])?;
   let id = kernel.apply(&spec, None, &drop).await?;
   packet[9] = 6;
-  for (flags, matched) in [(0x0002u16, false), (0x0100, false), (0x0102, true), (0x0112, false)] {
+  for (flags, offset, matched) in [
+    (0x0002u16, 0u16, false),
+    (0x0100, 0, false),
+    (0x0102, 0, true),
+    (0x0102, 1, false),
+    (0x0112, 0, false),
+  ] {
+    packet[6..8].copy_from_slice(&offset.to_be_bytes());
     packet[32..34].copy_from_slice(&(0x5000 | flags).to_be_bytes());
     let result = sendto(sock.as_raw_fd(), &packet, &addr, MsgFlags::empty());
     let expected = if matched { Err(Errno::EPERM) } else { Ok(packet.len()) };
-    assert_eq!(result, expected, "{spec}, flags {flags:#x}");
+    assert_eq!(result, expected, "{spec}, flags {flags:#x}, offset {offset}");
   }
   kernel.remove(&id).await;
 
@@ -705,6 +731,7 @@ async fn test_transport_protocols() -> anyhow::Result<()> {
   let flags = Op::not_all(0x1000 | Op::SYN);
   let spec = Flowspec::try_from_components(Ipv4, [Component::TcpFlags(flags.into())])?;
   let id = kernel.apply(&spec, None, &drop).await?;
+  packet[6..8].fill(0);
   packet[32..34].copy_from_slice(&[0x50, Op::SYN as u8]);
   let send = |bytes: &[u8]| sendto(sock.as_raw_fd(), bytes, &addr, MsgFlags::empty());
   assert_eq!(send(&packet), Err(Errno::EPERM));

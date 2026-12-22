@@ -275,13 +275,29 @@ impl Flowspec {
     } else {
       None
     };
+    // Some kernels read transport fields from the payload of non-initial
+    // fragments. Only inspect TCP flags when the fragment offset is zero.
+    let fragment_guard = if tcp_flags {
+      Some(match self.afi() {
+        Afi::Ipv4 => {
+          let offset = expr::Expression::BinaryOperation(Box::new(expr::BinaryOperation::AND(
+            make_payload_field("ip", "frag-off"),
+            Number(0x1fff),
+          )));
+          smallvec_inline![smallvec_inline![make_match(stmt::Operator::EQ, offset, Number(0))]]
+        }
+        Afi::Ipv6 => ipv6_fragment_stmts(&Op::not_any(Op::IS_FRAG).into())?,
+      })
+    } else {
+      None
+    };
     let guarded = protocol_guard.is_some();
     let result = self
       .components()
       .filter(move |c| !guarded || !matches!(c, Component::Protocol(_)))
       .map(move |x| x.to_nft_stmts(self.afi(), transport))
       .filter(|x| x.is_err() || x.as_ref().is_ok_and(|y| !y.is_empty()));
-    Ok(protocol_guard.into_iter().map(Ok).chain(result))
+    Ok(protocol_guard.into_iter().chain(fragment_guard).map(Ok).chain(result))
   }
 }
 
@@ -354,8 +370,7 @@ fn tcp_flag_stmts(ops: &Ops<Bitmask>) -> Result<StatementBranch<'static>> {
     return Err(Error::MatchNothing);
   }
   if excluded.is_empty() {
-    // Even an unrestricted match requires a readable flags byte. The
-    // protocol guard alone also matches non-initial fragments.
+    // Even an unrestricted match requires a readable flags byte.
     let readable = make_match(stmt::Operator::GEQ, make_payload_field("tcp", "flags"), Number(0));
     return Ok(smallvec_inline![smallvec_inline![readable]]);
   }
@@ -899,7 +914,7 @@ mod tests {
     let branches = spec.to_nft_stmts()?.collect::<Result<Vec<_>>>()?;
     let protocols = ranges_to_expr(expected.iter().map(|&p| p..=p).collect(), 0xff)?;
     let guard = make_match(stmt::Operator::EQ, make_meta(expr::MetaKey::L4proto), protocols);
-    assert_eq!(branches.len(), if tcp_flags { 2 } else { 1 });
+    assert_eq!(branches.len(), if tcp_flags { 3 } else { 1 });
     assert_eq!(branches[0].len(), 1);
     assert_eq!(branches[0][0].as_slice(), [guard]);
     Ok(())
@@ -920,7 +935,7 @@ mod tests {
     let spec = Flowspec::try_from_components(Afi::Ipv6, components)?;
     let branches = spec.to_nft_stmts()?.collect::<Result<Vec<_>>>()?;
     let guard = make_match(stmt::Operator::EQ, make_meta(expr::MetaKey::L4proto), Number(expected));
-    assert_eq!(branches.len(), if tcp_flags { 2 } else { 1 });
+    assert_eq!(branches.len(), if tcp_flags { 3 } else { 1 });
     assert_eq!(branches[0].len(), 1);
     assert_eq!(branches[0][0].as_slice(), [guard]);
     Ok(())
